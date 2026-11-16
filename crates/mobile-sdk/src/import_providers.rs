@@ -147,19 +147,13 @@ fn google_keep() -> ProviderSpec {
         icon_name: "ic_provider_google_keep".into(),
         brand_color: "#FBBC04".into(),
         instructions_markdown: concat!(
-            "Google Keep doesn't expose a personal API, so the import\n",
-            "goes through **Google Takeout**:\n\n",
-            "1. Tap **Open Takeout** below — you'll land on a page\n",
-            "   that already has Keep selected.\n",
-            "2. Scroll to the bottom, hit **Next step**, choose **ZIP**\n",
-            "   as the file type, and request the export.\n",
-            "3. Google emails you a download link (usually within a few\n",
-            "   minutes). Save the ZIP somewhere you can find it.\n",
-            "4. Come back here and tap **Pick the Takeout ZIP**.\n",
-            "\n",
-            "Everything in your Takeout ZIP is decrypted on this device\n",
-            "before it's encrypted under your vault key. The server\n",
-            "never sees your Keep notes in plaintext.\n",
+            "Your Keep notes come from **Google Takeout**:\n\n",
+            "1. Choose **Open Google Takeout**. Keep is already selected there.\n",
+            "2. At the bottom, choose **Next step**, pick **.zip** as the file\n",
+            "   type, and create the export.\n",
+            "3. Google emails you a download link, usually within a few\n",
+            "   minutes. Save the file.\n",
+            "4. Come back here and choose **Pick the downloaded file…**\n",
         )
         .into(),
         caveats: vec![
@@ -184,18 +178,15 @@ fn evernote_file() -> ProviderSpec {
         icon_name: "ic_provider_evernote".into(),
         brand_color: "#00A82D".into(),
         instructions_markdown: concat!(
-            "Export your Evernote notebooks to **ENEX** files from the\n",
-            "Evernote desktop app: right-click a notebook → **Export**\n",
-            "→ **ENEX**.\n\n",
-            "You can pick one ENEX file at a time. Repeat for each\n",
-            "notebook you want to bring over.\n",
+            "In the Evernote desktop app, right-click a notebook, choose\n",
+            "**Export**, and save it as an **ENEX** file.\n\n",
+            "Then choose **Pick a file**. You can pick one ENEX file at a\n",
+            "time, so repeat for each notebook you want to bring over.\n",
         )
         .into(),
         caveats: vec![
-            "Notebook structure is flattened — Evernote notebook names \
-             become labels on each note."
-                .into(),
-            "Embedded media (images, audio) is not imported yet.".into(),
+            "Evernote tags become labels. Notebooks aren't recreated.".into(),
+            "Images and audio in notes aren't imported yet.".into(),
         ],
     }
 }
@@ -211,15 +202,13 @@ fn standard_notes_file() -> ProviderSpec {
         icon_name: "ic_provider_standard_notes".into(),
         brand_color: "#086DD6".into(),
         instructions_markdown: concat!(
-            "In Standard Notes: **Account → Data backups → Download\n",
-            "backup**. Choose the **Decrypted JSON** option (we don't\n",
-            "support encrypted backups in this flow yet).\n",
+            "In Standard Notes, open **Account**, go to **Data backups**,\n",
+            "choose **Decrypted** and select **Download backup**. Then\n",
+            "choose **Pick a file**.\n",
         )
         .into(),
         caveats: vec![
-            "Encrypted backups aren't supported yet — use the \
-             decrypted JSON export."
-                .into(),
+            "Encrypted backups can't be imported yet.".into(),
         ],
     }
 }
@@ -240,9 +229,8 @@ fn plain_text() -> ProviderSpec {
         icon_name: "ic_provider_plain_text".into(),
         brand_color: "#CBA6F7".into(),
         instructions_markdown: concat!(
-            "Pick a single `.txt` / `.md` file, or a ZIP archive of\n",
-            "them. The first line becomes the note title and the rest\n",
-            "is the body.\n",
+            "Pick a `.txt` or `.md` file, or a `.zip` of several. The\n",
+            "first line becomes the note's title and the rest its text.\n",
         )
         .into(),
         caveats: vec![],
