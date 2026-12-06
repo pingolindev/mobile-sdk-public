@@ -1,0 +1,286 @@
+{
+ "areas": [
+  {
+   "addresses": [
+    {
+     "city": "Ripon",
+     "confidence": 10000,
+     "country": "USA",
+     "house_number": "99999999999",
+     "lat": 37730000,
+     "lng": -121130000,
+     "postcode": "95366",
+     "source": "openaddresses",
+     "state": "CA",
+     "street": "Big Number Rd",
+     "text": "99999999999 Big Number Rd"
+    },
+    {
+     "city": "Ripon",
+     "confidence": 10000,
+     "country": "USA",
+     "house_number": "007",
+     "lat": 37700000,
+     "lng": -121100000,
+     "postcode": "",
+     "source": "openaddresses",
+     "state": "CA",
+     "street": "Bond St",
+     "text": "007 Bond St"
+    },
+    {
+     "city": "Ripon",
+     "confidence": 10000,
+     "country": "USA",
+     "house_number": "1220",
+     "lat": 37741712,
+     "lng": -121124446,
+     "postcode": "95366",
+     "source": "openaddresses",
+     "state": "CA",
+     "street": "Canal Drive",
+     "text": "1220 Canal Drive"
+    },
+    {
+     "city": "Ripon",
+     "confidence": 10000,
+     "country": "USA",
+     "house_number": "341",
+     "lat": 37741100,
+     "lng": -121130100,
+     "postcode": "95366",
+     "source": "openstreetmap",
+     "state": "CA",
+     "street": "East Main Street",
+     "text": "341 East Main Street"
+    },
+    {
+     "city": "Berlin",
+     "confidence": 8500,
+     "country": "DEU",
+     "house_number": "5",
+     "lat": 52520000,
+     "lng": 13405000,
+     "postcode": "10115",
+     "source": "openstreetmap",
+     "state": "",
+     "street": "Hauptstraße",
+     "text": "Hauptstraße 5"
+    },
+    {
+     "city": "Ripon",
+     "confidence": 10000,
+     "country": "USA",
+     "house_number": "12A",
+     "lat": 37740000,
+     "lng": -121130000,
+     "postcode": "95366",
+     "source": "openaddresses",
+     "state": "CA",
+     "street": "Main St",
+     "text": "12A Main St"
+    },
+    {
+     "city": "Ripon",
+     "confidence": 10000,
+     "country": "USA",
+     "house_number": "",
+     "lat": 37720000,
+     "lng": -121120000,
+     "postcode": "95366",
+     "source": "openaddresses",
+     "state": "CA",
+     "street": "Nameless Way",
+     "text": "Nameless Way"
+    },
+    {
+     "city": "Ripon",
+     "confidence": 10000,
+     "country": "USA",
+     "house_number": "0",
+     "lat": 37710000,
+     "lng": -121110000,
+     "postcode": "95366",
+     "source": "openaddresses",
+     "state": "CA",
+     "street": "Zero Rd",
+     "text": "0 Zero Rd"
+    }
+   ],
+   "cell": "9q9y",
+   "kind": 1,
+   "length": 436,
+   "meta": [
+    [
+     "geohash",
+     "9q9y"
+    ],
+    [
+     "precision",
+     "4"
+    ]
+   ],
+   "offset": 100,
+   "places": [
+    {
+     "category": "food",
+     "city": "Los Angeles",
+     "country": "USA",
+     "housenumber": "709",
+     "lat": 34083800,
+     "lng": -118344500,
+     "name": "Pink's Hot Dogs",
+     "postcode": "90038",
+     "source": "openstreetmap",
+     "state": "CA",
+     "street": "North La Brea Avenue"
+    },
+    {
+     "category": "",
+     "city": "Ripon",
+     "country": "USA",
+     "housenumber": "",
+     "lat": 37740000,
+     "lng": -121130000,
+     "name": "Café ☕",
+     "postcode": "",
+     "source": "openstreetmap",
+     "state": "CA",
+     "street": ""
+    }
+   ],
+   "sha256_8": "282c2818c04a756f"
+  },
+  {
+   "addresses": [
+    {
+     "city": "Ripon",
+     "confidence": 10000,
+     "country": "USA",
+     "house_number": "1220",
+     "lat": 37741712,
+     "lng": -121124446,
+     "postcode": "95366",
+     "source": "openaddresses",
+     "state": "CA",
+     "street": "Canal Drive",
+     "text": "1220 Canal Drive"
+    },
+    {
+     "city": "Sydney",
+     "confidence": 10000,
+     "country": "AUS",
+     "house_number": "3",
+     "lat": -33868800,
+     "lng": 151209300,
+     "postcode": "2000",
+     "source": "openaddresses",
+     "state": "NSW",
+     "street": "George Street",
+     "text": "3 George Street"
+    },
+    {
+     "city": "",
+     "confidence": 10000,
+     "country": "",
+     "house_number": "1",
+     "lat": 0,
+     "lng": 1,
+     "postcode": "",
+     "source": "openaddresses",
+     "state": "",
+     "street": "Null Island Rd",
+     "text": "1 Null Island Rd"
+    },
+    {
+     "city": "Ripon",
+     "confidence": 10000,
+     "country": "USA",
+     "house_number": " 7",
+     "lat": 37730000,
+     "lng": -121140000,
+     "postcode": "95366",
+     "source": "openaddresses",
+     "state": "CA",
+     "street": "Space St",
+     "text": " 7 Space St"
+    }
+   ],
+   "cell": "9q9yb",
+   "kind": 1,
+   "length": 230,
+   "meta": [
+    [
+     "geohash",
+     "9q9yb"
+    ],
+    [
+     "precision",
+     "5"
+    ]
+   ],
+   "offset": 536,
+   "places": [],
+   "sha256_8": "d4425205ef6c5e5b"
+  },
+  {
+   "addresses": [],
+   "cell": "9q9z",
+   "kind": 1,
+   "length": 38,
+   "meta": [
+    [
+     "geohash",
+     "9q9z"
+    ]
+   ],
+   "offset": 766,
+   "places": [],
+   "sha256_8": "d254945ea0cf603b"
+  }
+ ],
+ "places": [
+  {
+   "addresses": [],
+   "cell": "9q9y",
+   "kind": 2,
+   "length": 211,
+   "meta": [
+    [
+     "license",
+     "https://opendatacommons.org/licenses/odbl/1-0/"
+    ]
+   ],
+   "offset": 44,
+   "places": [
+    {
+     "category": "food",
+     "city": "Los Angeles",
+     "country": "USA",
+     "housenumber": "709",
+     "lat": 34083800,
+     "lng": -118344500,
+     "name": "Pink's Hot Dogs",
+     "postcode": "90038",
+     "source": "openstreetmap",
+     "state": "CA",
+     "street": "North La Brea Avenue"
+    },
+    {
+     "category": "",
+     "city": "Ripon",
+     "country": "USA",
+     "housenumber": "",
+     "lat": 37740000,
+     "lng": -121130000,
+     "name": "Café ☕",
+     "postcode": "",
+     "source": "openstreetmap",
+     "state": "CA",
+     "street": ""
+    }
+   ],
+   "sha256_8": "1cf4de99c3e2acaf"
+  }
+ ]
+}

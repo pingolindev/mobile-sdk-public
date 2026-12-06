@@ -13,6 +13,12 @@ name = "uniffi-bindgen"
 path = "uniffi-bindgen.rs"
 
 [dependencies]
+# Post-quantum: the X-Wing seal and the share seal format (pq_note_share),
+# shared with the other clients. pingolin-crypto is its own repo (a sibling
+# checkout), as for the mobile-sdk crate.
+# Without pingolin-crypto's default `mldsa` feature: this crate signs nothing post-quantum yet,
+# and leaving it out keeps AWS-LC (aws-lc-rs) out of this library.
+pingolin-crypto = { path = "../../../pingolin-crypto", default-features = false }
 # Yjs-compatible CRDT. The web side uses the JS `yjs` package; `yrs` is
 # the upstream Rust port with identical wire format, so the two talk to
 # each other through the relay without any translation layer.
@@ -29,18 +35,22 @@ rand = "0.8"
 # (XSalsa20-Poly1305) identical to libsodium's crypto_secretbox on the
 # web side.
 crypto_secretbox = "0.1"
+# Not used directly: named only to turn on its `zeroize` feature, so the
+# Poly1305 state (key and accumulator) that crypto_secretbox and
+# chacha20poly1305 build is wiped when it drops.
+poly1305 = { version = "0.8", features = ["zeroize"] }
 # Keyed BLAKE2b matches the web's libsodium `crypto_generichash` used
 # for per-note collab key derivation, so both sides arrive at the same
 # 32-byte session key.
 blake2 = "0.10"
-# X25519 + NaCl crypto_box_seal for wrapping per-note content keys for
-# share recipients. Byte-compatible with libsodium's sealed_box on the
-# web side.
-crypto_box = { version = "0.9", features = ["seal"] }
-curve25519-dalek = "4"
+# X25519 for the NaCl crypto_box_seal that wraps per-note content keys for
+# share recipients (sealed and opened in lib.rs on these primitives plus
+# crypto_secretbox and blake2). Byte-compatible with libsodium's sealed_box on
+# the web side; pinned against crypto_box 0.9 output in the tests.
+curve25519-dalek = "5.1"
 # Ed25519 sign/verify for share-invite wrap signatures. Same
 # version the mobile SDK uses, so one version is audited for both.
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 # BLAKE3 keyed_hash + derive_key for the canonical sig_input
 # hash and the SAS context key. Matches web (@noble/hashes/blake3)
 # and the mobile SDK byte-for-byte.

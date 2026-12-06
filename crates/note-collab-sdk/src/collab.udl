@@ -46,6 +46,23 @@ namespace collab {
   [Throws=CollabError]
   WrapVerifyResult verify_note_share_wrap_gen(string signing_pubkey_hex, string signature_hex, NoteShareWrapParams params);
 
+  // Post-quantum writer: a share's content key sealed to the recipient's X-Wing key,
+  // beside the classical sealed box, signed with `secret_seed`. Only to a key whose account
+  // statement verifies under the signing key the app pinned for the recipient, naming the
+  // sharing key it pinned. Null when anything is missing or does not verify.
+  NoteShareSeal? seal_note_share_content_key(
+    bytes content_key,
+    string item_id,
+    u32 generation,
+    string sender_user_id,
+    string recipient_user_id,
+    string recipient_sharing_pubkey_hex,
+    string recipient_signing_pubkey_hex,
+    string recipient_kem_pubkey_hex,
+    string kem_statement_signature_hex,
+    bytes secret_seed
+  );
+
   // Mint a fresh Ed25519 identity keypair (32-byte secret seed +
   // 32-byte verifying key as hex). Mirrors the mobile-sdk crate's
   // `generate_signing_keypair`.
@@ -88,6 +105,13 @@ dictionary WrappedKey {
 dictionary NoteCiphertext {
   string nonce_b64;
   string ciphertext_b64;
+};
+
+// A share's X-Wing seal (base64) and the sharer's signature over it (hex), for a share
+// request's `pq_wrapped_key` and `pq_wrap_signature`. Public values.
+dictionary NoteShareSeal {
+  string pq_wrapped_key_b64;
+  string pq_wrap_signature_hex;
 };
 
 dictionary NoteSigningKeyPair {

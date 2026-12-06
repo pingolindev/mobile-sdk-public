@@ -25,24 +25,33 @@ hex = "0.4"
 # Crypto (re-exported from pingolin-crypto)
 chacha20poly1305 = "0.10"
 crypto_secretbox = "0.1"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+ed25519-dalek = "3"
 blake3 = "1"
 # Keyed BLAKE2b-256: libsodium's crypto_generichash(32, msg, key), the
 # derivation the account portal and both web apps use for app-scoped keys.
 blake2 = "0.10"
 rand = "0.8"
-# VOPRF client for privacy-preserving geocode tokens (Privacy-Pass style).
-# Version + features MUST match the track server's VOPRF implementation
-# (`voprf` 0.5 with `ristretto255`) so the blinded elements, evaluations,
-# proofs, and finalized outputs interop byte-for-byte.
-voprf = { version = "0.5", features = ["ristretto255"] }
+# rand_core 0.10's traits, for the crates that take them (dalek 3, sid-voprf);
+# the bytes still come from rand 0.8's OsRng (src/os_rng.rs).
+rand_core_010 = { package = "rand_core", version = "0.10" }
+# VOPRF client for privacy-preserving geocode tokens (Privacy-Pass style),
+# RFC 9497 OPRF(ristretto255, SHA-512). `sid-voprf` is the track server's own
+# VOPRF crate (facebook/voprf kept on curve25519-dalek 5); imported as `voprf`
+# so the code reads the same. The key and token output are pinned in the
+# geocode_tokens tests to what voprf 0.5 produced, so tokens interop byte-for-byte.
+voprf = { package = "sid-voprf", version = "0.6", features = ["ristretto255"] }
 zeroize = { version = "1", features = ["derive"] }
 argon2 = "0.5"
 srp = "0.6"
 sha2 = "0.10"
 bcrypt = "0.16"
 num-bigint = "0.4"
+
+# Names in one spelling (town_search.rs). Both are in the tree already, under
+# reqwest's url.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 
 # Error handling
 thiserror = "2"
@@ -89,7 +98,12 @@ async-stream = "0.3"
 # HTTP client for REST API fallback
 # Use rustls-tls-webpki-roots to bundle Mozilla CA certificates (required for Android
 # where native-roots doesn't have access to system certificates)
-reqwest = { version = "0.12", features = ["json", "rustls-tls-webpki-roots", "gzip"], default-features = false }
+# TLS: rustls on aws-lc-rs with the post-quantum hybrid group first, configured
+# in src/tls.rs and handed to reqwest (no provider of reqwest's own, no
+# process-wide default). Roots: webpki-roots, as reqwest's feature used.
+reqwest = { version = "0.12", features = ["json", "rustls-tls-manual-roots-no-provider", "gzip"], default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+webpki-roots = "1"
 
 # Utils
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -98,7 +112,7 @@ once_cell = "1"
 
 # Geocoding (local SQLite database)
 # Always use bundled SQLite for mobile SDK to ensure consistent builds
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions"] }
 zstd = "0.13"
 
 # Android logging (forwards tracing to logcat)

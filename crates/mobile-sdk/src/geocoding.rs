@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::town_search::{match_expression, CitySearchOptions, Misspelling, Town, TownOrder, REST};
 use crate::MobileError;
 
 // ============================================================================
@@ -137,115 +138,6 @@ pub struct GeocodingResult {
 // equivalents so the search matches whichever form the data happens to use,
 // without rewriting the query (which would break POIs like "Second Cup").
 
-/// (spelled-out ordinal, numeric ordinal) pairs for single-token ordinals.
-/// Covers 1 to 20 plus the round tens through 100: the forms that stay a single
-/// token in both search paths (FTS unicode61 and the tile LIKE tokenizer both
-/// split on '-', so compound spelled-out ordinals like "twenty-third" wouldn't
-/// survive as one token anyway; those are nearly always typed numerically).
-const ORDINAL_PAIRS: &[(&str, &str)] = &[
-    ("first", "1st"),
-    ("second", "2nd"),
-    ("third", "3rd"),
-    ("fourth", "4th"),
-    ("fifth", "5th"),
-    ("sixth", "6th"),
-    ("seventh", "7th"),
-    ("eighth", "8th"),
-    ("ninth", "9th"),
-    ("tenth", "10th"),
-    ("eleventh", "11th"),
-    ("twelfth", "12th"),
-    ("thirteenth", "13th"),
-    ("fourteenth", "14th"),
-    ("fifteenth", "15th"),
-    ("sixteenth", "16th"),
-    ("seventeenth", "17th"),
-    ("eighteenth", "18th"),
-    ("nineteenth", "19th"),
-    ("twentieth", "20th"),
-    ("thirtieth", "30th"),
-    ("fortieth", "40th"),
-    ("fiftieth", "50th"),
-    ("sixtieth", "60th"),
-    ("seventieth", "70th"),
-    ("eightieth", "80th"),
-    ("ninetieth", "90th"),
-    ("hundredth", "100th"),
-];
-
-/// (full street type, abbreviation) pairs. Bidirectional so "6th st" finds
-/// "6th Street" and vice-versa.
-const STREET_TYPE_PAIRS: &[(&str, &str)] = &[
-    ("street", "st"),
-    ("avenue", "ave"),
-    ("boulevard", "blvd"),
-    ("road", "rd"),
-    ("drive", "dr"),
-    ("lane", "ln"),
-    ("court", "ct"),
-    ("place", "pl"),
-    ("terrace", "ter"),
-    ("parkway", "pkwy"),
-    ("highway", "hwy"),
-    ("circle", "cir"),
-    ("square", "sq"),
-];
-
-/// All equivalent forms of a single lowercased token, always including the
-/// token itself first. A token is at most one of {ordinal, street-type}, so
-/// the result is 1 or 2 entries.
-fn token_equivalents(token: &str) -> Vec<String> {
-    let mut out = vec![token.to_string()];
-    for &(word, num) in ORDINAL_PAIRS {
-        if token == word {
-            out.push(num.to_string());
-        } else if token == num {
-            out.push(word.to_string());
-        }
-    }
-    for &(full, abbr) in STREET_TYPE_PAIRS {
-        if token == full {
-            out.push(abbr.to_string());
-        } else if token == abbr {
-            out.push(full.to_string());
-        }
-    }
-    out
-}
-
-/// True for a numeric ordinal token ("6th", "1st", "21st") whose bare
-/// `%substring%` match would be noisy: "6th" is a substring of "16th",
-/// "26th", "106th". Such tokens get word-boundary LIKE patterns instead so a
-/// search for 6th Street doesn't also pull 16th/26th. Spelled-out ordinals
-/// ("sixth") aren't substrings of larger ordinals, so they don't need this.
-fn needs_word_boundary(token: &str) -> bool {
-    let suffix_len = if token.ends_with("st")
-        || token.ends_with("nd")
-        || token.ends_with("rd")
-        || token.ends_with("th")
-    {
-        2
-    } else {
-        return false;
-    };
-    let digits = &token[..token.len() - suffix_len];
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-
-/// Column expression for word-boundary matching: the stored text with hyphens
-/// folded to spaces.
-///
-/// Word boundaries are matched with space-delimited LIKE patterns (`% n %`),
-/// but plenty of names separate their words with hyphens instead. Without the
-/// fold, "in n out" finds nothing: the indexed "in-n-out burger" has no space
-/// around the `n`, while typing "in-n-out" does match, since that stays one
-/// token and matches as a substring. Folding the separator at match time
-/// leaves the stored index alone, so tiles already on a device match too.
-fn wb_col(col: &str) -> String {
-    format!("REPLACE({}, '-', ' ')", col)
-}
-
 /// Delete leftover whole-region databases that older versions downloaded.
 ///
 /// Regions were written flat into the geocoding root as `{region_id}.sqlite`
@@ -344,6 +236,102 @@ impl GeocodingDownloader {
 // Tile-based geocoding (auto-download on demand)
 // ============================================================================
 
+/// Where the tiles, city lists and shards are published.
+const CDN_URL: &str = "https://geocoding.pingolin.com";
+
+/// A file's URL for one build of its family. A rebuild overwrites the files
+/// under the names they had, so without the version a cache on the way can
+/// answer with an earlier build's copy, which would then be kept here as the
+/// new one.
+/// What a download larger than its caller allows fails with
+/// (`TileGeocoder::ensure_tile_for_coords_loaded_within`), read by `is_over_cap`.
+const OVER_CAP: &str = "larger than the download allowed";
+
+fn over_cap(what: &str, bytes: u64, cap: Option<u64>) -> MobileError {
+    MobileError::NetworkError(format!("{what}: {bytes} bytes, {OVER_CAP} ({})", cap.unwrap_or_default()))
+}
+
+fn is_over_cap(e: &MobileError) -> bool {
+    matches!(e, MobileError::NetworkError(m) if m.contains(OVER_CAP))
+}
+
+/// A response's body as `body_within` read it.
+enum Body {
+    Read(Vec<u8>),
+    /// More bytes than allowed, by its Content-Length or as they arrived: the
+    /// rest is not read.
+    TooLarge(u64),
+    Failed(String),
+}
+
+/// A response's body, unless it is larger than `cap` bytes.
+async fn body_within(mut resp: reqwest::Response, cap: Option<u64>) -> Body {
+    let Some(cap) = cap else {
+        return match resp.bytes().await {
+            Ok(b) => Body::Read(b.to_vec()),
+            Err(e) => Body::Failed(format!("{e:?}")),
+        };
+    };
+    if let Some(n) = resp.content_length().filter(|&n| n > cap) {
+        return Body::TooLarge(n);
+    }
+    let mut out = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(c)) => {
+                out.extend_from_slice(&c);
+                if out.len() as u64 > cap {
+                    return Body::TooLarge(out.len() as u64);
+                }
+            }
+            Ok(None) => return Body::Read(out),
+            Err(e) => return Body::Failed(format!("{e:?}")),
+        }
+    }
+}
+
+/// What `TileGeocoder::compact_cell` found.
+enum CompactCell {
+    /// The cell, and the bytes fetched for it.
+    Fetched(Vec<u8>, u32),
+    /// Larger than the caller allows: its file, larger still, is not asked for
+    /// either.
+    TooLarge(u32),
+    /// Not to be had: the compact files are off, of another version or without
+    /// the cell, or it could not be read.
+    Missing,
+}
+
+/// Folds a shard's names into `file` (tile_search::fold_index): a copy that no
+/// lookup reads yet. Its journal is kept in memory, so none is left on disk to
+/// be applied to another file.
+fn fold_shard_file(file: &Path) -> Result<(), String> {
+    let conn = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string())?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = MEMORY", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if !mode.eq_ignore_ascii_case("memory") {
+        return Err(format!("journal mode {mode}"));
+    }
+    crate::tile_search::fold_index(&conn)
+}
+
+fn versioned(url: String, version: &str) -> String {
+    if version.is_empty() {
+        return url;
+    }
+    let escaped: String = version
+        .bytes()
+        .map(|b| match b {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{:02X}", b),
+        })
+        .collect();
+    format!("{}?v={}", url, escaped)
+}
+
 /// Slim manifest format (v3.0): the precision plus the sorted list of tile
 /// IDs that exist on the CDN, and nothing else. It carries no per-tile
 /// filename or size: the URL is always `tiles/<tile_id>.sqlite.zst` so the
@@ -358,12 +346,21 @@ pub struct ManifestV3 {
     pub tiles: Vec<String>,
     // v4 additions (absent in v3 → default empty). The `pois` family is the
     // Overture-enriched POI tiles; `pois_version` is its per-family cache key.
-    // (v4 also carries `tiles_version`; address-tile invalidation keys off
-    // `updated_at`, so it is not read here.)
     #[serde(default)]
     pub pois: Vec<String>,
     #[serde(default)]
     pub pois_version: String,
+    // Address tiles: the version in their URL. A cached one is still checked
+    // against `updated_at`.
+    #[serde(default)]
+    pub tiles_version: String,
+    // The per-city shards under `addr/`.
+    #[serde(default)]
+    pub addr_version: String,
+    // The town lists (`cities/`): a phone checks its lists again when it changes
+    // (`CityIndex::follow_lists_version`).
+    #[serde(default)]
+    pub cities_version: String,
 }
 
 /// In-memory tile manifest. Owns a HashSet for O(1) tile-existence
@@ -381,8 +378,14 @@ pub struct TileManifest {
     /// Enriched POI tile ids (the `pois/` family). Empty under a v3 manifest.
     pub pois: std::collections::HashSet<String>,
     /// Per-family cache key for `pois/`: a POI refresh bumps only this, so
-    /// cached address tiles survive (see `ensure_pois_tile_loaded`).
+    /// cached address tiles survive (see `ensure_pois_tile_within`).
     pub pois_version: String,
+    /// Version of the `tiles/` family, for the URL (see `versioned`).
+    pub tiles_version: String,
+    /// Cache key of the per-city shards. Empty when the manifest has none.
+    pub addr_version: String,
+    /// Version of the town lists. Empty when the manifest has none.
+    pub cities_version: String,
 }
 
 // ============================================================================
@@ -485,10 +488,12 @@ fn store_cached_manifest(
     write_atomically(&dir.join(MANIFEST_CACHE_META), &meta_bytes)
 }
 
-/// One manifest request's outcome.
-enum ManifestFetch {
-    /// 304 to a conditional request: the cached body is current.
+/// One request's outcome.
+enum Fetched {
+    /// 304 to a conditional request: the copy here is current.
     NotModified { fresh_for_secs: u64 },
+    /// 404.
+    Missing,
     /// A full body, with the validators to revalidate it next time.
     Body {
         bytes: Vec<u8>,
@@ -498,13 +503,13 @@ enum ManifestFetch {
     },
 }
 
-/// GET one manifest file, conditionally when `validators` (etag,
-/// last-modified) are given.
-async fn fetch_manifest_file(
+/// GET one file, conditionally when `validators` (etag, last-modified) are
+/// given.
+async fn fetch_if_changed(
     client: &reqwest::Client,
     url: &str,
     validators: Option<(Option<&str>, Option<&str>)>,
-) -> Result<ManifestFetch, MobileError> {
+) -> Result<Fetched, MobileError> {
     use reqwest::header::{AGE, CACHE_CONTROL, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 
     let mut request = client.get(url);
@@ -529,10 +534,13 @@ async fn fetch_manifest_file(
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         if validators.is_none() {
             return Err(MobileError::NetworkError(
-                "HTTP 304 to an unconditional manifest request".to_string(),
+                "HTTP 304 to an unconditional request".to_string(),
             ));
         }
-        return Ok(ManifestFetch::NotModified { fresh_for_secs });
+        return Ok(Fetched::NotModified { fresh_for_secs });
+    }
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Fetched::Missing);
     }
     if !resp.status().is_success() {
         return Err(MobileError::NetworkError(format!("HTTP {}", resp.status())));
@@ -544,7 +552,60 @@ async fn fetch_manifest_file(
         .await
         .map_err(|e| MobileError::NetworkError(e.to_string()))?
         .to_vec();
-    Ok(ManifestFetch::Body { bytes, etag, last_modified, fresh_for_secs })
+    Ok(Fetched::Body { bytes, etag, last_modified, fresh_for_secs })
+}
+
+/// How long a search waits for the new build of a shard it has an older copy
+/// of, and how long after a failure it goes without asking again.
+const SHARD_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SHARD_REFRESH_PAUSE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Area and place files come as compact cells (compact.rs) when the compact files
+/// were built from the version of them the app has; otherwise, and on any failure,
+/// the files themselves. Off by default; an app turns it on with
+/// `set_compact_files`, for example on a metered network.
+pub(crate) const COMPACT_FILES_ENABLED: bool = false;
+const COMPACT_MANIFEST: &str = "compact-v1/manifest-compact-v1.json";
+/// How long a compact manifest is used before it is asked for again, and how long
+/// after it could not be had.
+const COMPACT_MANIFEST_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+const COMPACT_MANIFEST_RETRY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// A pack's directory by (family, region), with the hash of the pack it was read from.
+type CompactDirectories = HashMap<(String, String), (String, Arc<Vec<crate::compact::Entry>>)>;
+
+/// The compact files as far as this geocoder has asked: their manifest, and the
+/// directories of the packs read so far.
+#[derive(Default)]
+struct CompactState {
+    enabled: bool,
+    manifest: Option<Arc<crate::compact::Manifest>>,
+    checked: Option<std::time::Instant>,
+    directories: CompactDirectories,
+}
+
+/// The worldwide name index (`name_index`), off until the apps try it (`set_name_index`).
+pub(crate) const NAME_INDEX_ENABLED: bool = false;
+
+/// The name index as far as this geocoder has asked: its manifest, the pack headers read so
+/// far (by version and pack), and the sorted cell list of the tile manifest it numbers.
+#[derive(Default)]
+struct NameIndexState {
+    enabled: bool,
+    manifest: Option<Arc<NamesManifest>>,
+    checked: Option<std::time::Instant>,
+    headers: HashMap<(String, u32), Arc<Vec<u8>>>,
+    cells: Option<(String, Arc<Vec<String>>)>,
+}
+
+/// `names-v1/manifest-names-v1.json`, what this reads of it.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct NamesManifest {
+    pub format: u32,
+    pub version: String,
+    #[serde(default)]
+    pub tiles_version: String,
+    pub path: String,
 }
 
 /// Tile-based geocoder that auto-downloads tiles on demand from CDN.
@@ -573,6 +634,44 @@ pub struct TileGeocoder {
     tile_lru_tick: Arc<Mutex<u64>>,
     /// Shared HTTP client: reuses connection pool and TLS sessions across requests
     client: reqwest::Client,
+    /// Shards whose newer build could not be had, and when that was tried.
+    shard_refresh_failed: Mutex<HashMap<i64, std::time::Instant>>,
+    /// Shards whose names could not be folded (`fold_kept_shard`), and when
+    /// that was tried.
+    shard_fold_failed: Mutex<HashMap<i64, std::time::Instant>>,
+    compact: Mutex<CompactState>,
+    names: Mutex<NameIndexState>,
+    /// One load of a tile at a time, and one read of a compact region's
+    /// directory: a second caller waits for the first, then finds it done. Keyed
+    /// "tile:<id>", "poi:<id>", "dir:<family>:<region>" (`with_gate`).
+    gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+/// A town a postcode's addresses are in: (city, state, country).
+type PostcodeTown = (String, String, String);
+/// Its addresses with the postcode: how many, the sum of their latitudes and of their
+/// longitudes, and the postcode as written.
+type PostcodeRows = (i64, f64, f64, String);
+
+/// `TileGeocoder::name_index_cells` without the network: the index is used only when it was built
+/// from the tiles `cells` lists (`tiles_version`), in format 1; then the keys of `query` are
+/// read through `fetch` and their cells ranked.
+#[allow(clippy::too_many_arguments)]
+fn names_for(
+    query: &str,
+    at: Option<(f64, f64)>,
+    home: Option<&str>,
+    limit: usize,
+    manifest: &NamesManifest,
+    tiles_version: &str,
+    cells: &[String],
+    fetch: impl FnMut(crate::name_index::Read) -> Result<Arc<Vec<u8>>, String>,
+) -> Vec<String> {
+    if manifest.format != 1 || manifest.tiles_version.is_empty() || manifest.tiles_version != tiles_version {
+        return Vec::new();
+    }
+    let found = crate::name_index::lookup(query, home, cells, fetch);
+    crate::name_index::rank(&found, at, limit)
 }
 
 /// SQL `ORDER BY` that sorts rows by distance from a focus point, or empty
@@ -735,6 +834,147 @@ fn query_pois_table(
     }
 }
 
+/// A tile opened for searching, read-only, with its full-text index (`fts`):
+/// one written without it gets it first, once (`compact::ensure_full_text`). If
+/// that fails it is searched without, with like.
+fn open_indexed(path: &str, fts: &str) -> Result<Connection, MobileError> {
+    let open = || Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| MobileError::StorageError(e.to_string()));
+    let conn = open()?;
+    if crate::tile_search::has_table(&conn, fts) {
+        return Ok(conn);
+    }
+    drop(conn);
+    match crate::compact::ensure_full_text(Path::new(path)) {
+        Ok(true) => tracing::info!("Tile indexed for searching"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("Tile not indexed, searched without: {}", e),
+    }
+    open()
+}
+
+/// Close the least recently used of `tiles` until they fit [`TileGeocoder::MAX_LOADED_TILES`].
+fn evict_oldest(tiles: &mut HashMap<String, (Connection, u64)>) {
+    while tiles.len() > TileGeocoder::MAX_LOADED_TILES {
+        let oldest = tiles.iter().min_by_key(|(_, (_, tick))| *tick).map(|(id, _)| id.clone());
+        match oldest {
+            Some(id) => {
+                tiles.remove(&id);
+            }
+            None => break,
+        }
+    }
+}
+
+/// Whether the full-text query `expr` runs on `table` of this tile: a tile
+/// without the index, or a query the index refuses, is searched with like.
+fn fts_runs(conn: &Connection, table: &str, expr: &str) -> bool {
+    crate::tile_search::has_table(conn, table)
+        && conn
+            .prepare(&format!("SELECT 1 FROM {table} WHERE {table} MATCH ?1 LIMIT 1"))
+            .and_then(|mut s| s.query_row([expr], |_| Ok(())).or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(()),
+                e => Err(e),
+            }))
+            .is_ok()
+}
+
+/// The condition and binds that find `tokens` in `column` of `table` (`text`
+/// of `addresses`, `name` of `pois`): through its full-text index, else like.
+fn match_condition(conn: &Connection, table: &str, column: &str, tokens: &[crate::tile_search::Token], more: &[Vec<String>]) -> (String, Vec<String>) {
+    let fts = format!("{table}_fts");
+    let expr = crate::tile_search::fts_query(column, tokens, more);
+    if fts_runs(conn, &fts, &expr) {
+        (format!("id IN (SELECT rowid FROM {fts} WHERE {fts} MATCH ?)"), vec![expr])
+    } else {
+        crate::tile_search::like_condition(&crate::tile_search::like_column(column), tokens, more, false)
+    }
+}
+
+/// `condition` for the rows that carry `postcode` as well, when one was typed:
+/// a tile's LIMIT then counts those rows only. If the nearest rows to the focus
+/// were taken first and those with the postcode kept, "starbucks 95354" with
+/// the map on Sacramento would keep none of Modesto's. A schema without the
+/// column fails to prepare and is passed over, as its rows carry no postcode.
+fn with_postcode(condition: String, binds: &mut Vec<String>, postcode: Option<&str>) -> String {
+    match postcode {
+        Some(postcode) => {
+            binds.push(postcode.to_string());
+            format!("({condition}) AND postcode = ?")
+        }
+        None => condition,
+    }
+}
+
+/// The addresses of one tile that match `tokens` (and carry `postcode`),
+/// nearest first (`order`).
+#[allow(clippy::too_many_arguments)]
+fn search_addresses(
+    conn: &Connection,
+    tokens: &[crate::tile_search::Token],
+    more: &[Vec<String>],
+    postcode: Option<&str>,
+    order: &str,
+    limit: u32,
+    results: &mut Vec<GeocodingResult>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let (condition, mut binds) = match_condition(conn, "addresses", "text", tokens, more);
+    let condition = with_postcode(condition, &mut binds, postcode);
+    binds.push(limit.to_string());
+    let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b as &dyn rusqlite::ToSql).collect();
+    // The wider schema first (locality columns, for two-line rows), then the
+    // oldest tiles' text-only one.
+    let shapes = [
+        format!("SELECT text, lat, lng, city, state, postcode, country FROM addresses WHERE {condition}{order} LIMIT ?"),
+        format!("SELECT text, lat, lng, NULL, NULL, NULL, NULL FROM addresses WHERE {condition}{order} LIMIT ?"),
+    ];
+    for sql in &shapes {
+        let Ok(mut stmt) = conn.prepare(sql) else { continue };
+        let Ok(rows) = stmt.query_map(&refs[..], |row| {
+            let text = |i: usize| -> Option<String> { row.get::<_, Option<String>>(i).unwrap_or(None).filter(|s| !s.is_empty()) };
+            Ok(GeocodingResult {
+                text: row.get(0)?,
+                lat: row.get(1)?,
+                lng: row.get(2)?,
+                result_type: "address".to_string(),
+                confidence: 0.8,
+                name: None,
+                city: text(3),
+                state: text(4),
+                postcode: text(5),
+                country: text(6),
+                address: None,
+            })
+        }) else { continue };
+        for row in rows.flatten() {
+            if seen.insert(row_dedup_key(&row)) {
+                results.push(row);
+            }
+        }
+        return;
+    }
+}
+
+/// The places of one tile (a combined tile's `pois`, or a `pois/` tile) that
+/// match `tokens` (and carry `postcode`), nearest first.
+#[allow(clippy::too_many_arguments)]
+fn search_places(
+    conn: &Connection,
+    tokens: &[crate::tile_search::Token],
+    more: &[Vec<String>],
+    postcode: Option<&str>,
+    focus: Option<(f64, f64)>,
+    limit: u32,
+    results: &mut Vec<GeocodingResult>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let (condition, mut binds) = match_condition(conn, "pois", "name", tokens, more);
+    let condition = with_postcode(condition, &mut binds, postcode);
+    binds.push(limit.to_string());
+    let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b as &dyn rusqlite::ToSql).collect();
+    query_pois_table(conn, &condition, &refs, results, seen, focus);
+}
+
 /// Zero-result fallback for POI names in one tile.
 ///
 /// Same contract as the city version: only reached when the
@@ -755,6 +995,9 @@ fn fuzzy_pois_in_tile(
     if budget == 0 {
         return;
     }
+    // A number typed is never nearly another: "1311 union street" is not the place
+    // called 1901 Union Street, nor "pier 93" Pier 39.
+    let typed_numbers = crate::tile_search::numbers(&q);
     let mut stmt = match conn.prepare(
         "SELECT id, name FROM pois WHERE name IS NOT NULL AND name <> ''",
     ) {
@@ -773,6 +1016,9 @@ fn fuzzy_pois_in_tile(
     for row in rows.flatten() {
         let (id, name) = row;
         let norm = name.to_lowercase().replace('\'', "").replace('\u{2019}', "");
+        if crate::tile_search::numbers(&norm) != typed_numbers {
+            continue;
+        }
         if let Some(d) = osa_distance_within(&q, &norm, budget) {
             hits.push((d, id));
         }
@@ -832,7 +1078,7 @@ fn fuzzy_pois_in_tile(
 ///
 /// Returns None as soon as the distance is known to exceed `max`, so the common
 /// case (two unrelated words) costs a length check and one row of the matrix.
-fn osa_distance_within(a: &str, b: &str, max: usize) -> Option<usize> {
+pub(crate) fn osa_distance_within(a: &str, b: &str, max: usize) -> Option<usize> {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let (n, m) = (a.len(), b.len());
     if n.abs_diff(m) > max {
@@ -877,7 +1123,7 @@ fn osa_distance_within(a: &str, b: &str, max: usize) -> Option<usize> {
 /// Zero below four characters: at that length almost everything is within one
 /// edit of something ("mart" -> "cart", "mars", "part"), and a fallback that
 /// fires on short input would answer noise instead of nothing.
-fn typo_budget(len: usize) -> usize {
+pub(crate) fn typo_budget(len: usize) -> usize {
     match len {
         0..=3 => 0,
         4..=6 => 1,
@@ -996,8 +1242,45 @@ fn city_match_expr(query: &str) -> Option<String> {
 /// tiles, or a combined tile and the enriched `pois/` family) still
 /// collapses, since both carry the same coordinates from the same upstream
 /// data.
+///
+/// An address that names its town is keyed by the town instead, as the web
+/// keys it: street line, city, state and postcode. OpenAddresses gathers one
+/// address from several sources, each with its own point 5 to 50 m from the
+/// others: Modesto's tile holds "1010 10th Street, Modesto, CA 95354" three
+/// times, up to 25 m apart, and all three were shown. Without a town, state
+/// or postcode the point stays in the key, so the same street line in two
+/// towns is never one row.
+/// `zst` decompressed into the file at `path`: streamed into a file beside it and
+/// then moved in place, so that a reader never meets half a tile and the whole
+/// tile is never in memory (six downloads run at once). Its size.
+fn write_decompressed(zst: &[u8], path: &Path) -> Result<u64, MobileError> {
+    let part = path.with_extension("sqlite.part");
+    let written = (|| -> std::io::Result<u64> {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&part)?);
+        zstd::stream::copy_decode(zst, &mut out)?;
+        out.into_inner().map_err(|e| e.into_error())?;
+        Ok(std::fs::metadata(&part)?.len())
+    })();
+    match written {
+        Ok(n) => {
+            std::fs::rename(&part, path).map_err(|e| MobileError::StorageError(e.to_string()))?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            Err(MobileError::StorageError(format!("Decompression failed: {}", e)))
+        }
+    }
+}
+
 fn row_dedup_key(r: &GeocodingResult) -> String {
-    format!("{}|{:.4}|{:.4}", r.text.trim().to_lowercase(), r.lat, r.lng)
+    let text = r.text.trim().to_lowercase();
+    let said = |field: &Option<String>| field.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if r.result_type == "address" && (said(&r.city) || said(&r.state) || said(&r.postcode)) {
+        let low = |field: &Option<String>| field.as_deref().unwrap_or_default().to_lowercase();
+        return format!("{text}|{}|{}|{}", low(&r.city), low(&r.state), r.postcode.as_deref().unwrap_or_default());
+    }
+    format!("{text}|{:.4}|{:.4}", r.lat, r.lng)
 }
 
 /// "709" + "N La Brea Ave" -> "709 N La Brea Ave".
@@ -1082,6 +1365,9 @@ impl TileGeocoder {
             tiles: tile_set,
             pois: poi_set,
             pois_version: parsed.pois_version,
+            tiles_version: parsed.tiles_version,
+            addr_version: parsed.addr_version,
+            cities_version: parsed.cities_version,
         };
         tracing::info!(
             "Loaded tile manifest: {} address tiles, {} poi tiles, precision={}",
@@ -1191,16 +1477,248 @@ impl TileGeocoder {
     /// anything else is stale and re-downloaded. Coarse (a pipeline rerun
     /// bumps that timestamp, so even unchanged tiles are refetched), but it
     /// keeps the manifest slim (no per-tile fingerprint over the wire).
-    fn ensure_tile_loaded(&self, tile_id: &str, rt: &tokio::runtime::Runtime) -> Result<(), MobileError> {
-        if self.loaded_tiles.lock().unwrap_or_else(|e| e.into_inner()).contains_key(tile_id) {
-            // The address tile is resident, but its enriched POI tile may not
-            // be (e.g. the address tile came from a cache written before the
-            // pois/ family existed). Ensure the POI tile before returning, or
-            // the enriched POIs never load.
-            self.ensure_pois_best_effort(tile_id, rt);
-            return Ok(());
+    /// The search of `forward_near` and `forward_near_in` (`scope`: the cells).
+    fn search_tiles(
+        &self,
+        query: &str,
+        limit: u32,
+        focus: Option<(f64, f64)>,
+        scope: Option<&[String]>,
+    ) -> Vec<GeocodingResult> {
+        // Prewarm: pulls in any tile_*.sqlite under storage_path that isn't
+        // already loaded. Idempotent and free after the first call.
+        self.load_all_cached_tiles();
+
+        // Per-search diagnostics for the "the city resolved but nothing was
+        // found in it" failure: how many tiles were actually searchable is the
+        // state nobody can reconstruct afterwards. The query text is
+        // deliberately NOT logged: it is user content. See the no-match log
+        // at the end of this function for why the level matters.
+        tracing::debug!(
+            addr_tiles = self.loaded_tiles.lock().map(|m| m.len()).unwrap_or(0),
+            poi_tiles = self.loaded_pois.lock().map(|m| m.len()).unwrap_or(0),
+            tokens = query.split_whitespace().count(),
+            "forward_near: searching"
+        );
+
+        // Tile precision (usually 4), used to map a POI back to its cell when
+        // attaching a street address below.
+        let precision = self
+            .manifest
+            .lock()
+            .ok()
+            .and_then(|m| m.as_ref().map(|mm| mm.precision))
+            .unwrap_or(4);
+
+        let words = crate::tile_search::words(query);
+        if words.tokens.is_empty() {
+            return Vec::new();
+        }
+        let in_scope = |tile_id: &str| {
+            scope.is_none_or(|cells| cells.iter().any(|c| !c.is_empty() && (tile_id.starts_with(c.as_str()) || c.starts_with(tile_id))))
+        };
+
+        // Bump LRU recency on every tile we're about to search, which keeps
+        // tiles the user is actively querying out of the eviction
+        // path. Done outside the inner lock to avoid contention.
+        let new_tick = self.next_lru_tick();
+        // The enriched pois/ family takes precedence over a combined tile's own
+        // pois for the same cell (it is the deduped superset).
+        let mut pois = self.loaded_pois.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, entry) in pois.iter_mut() {
+            if in_scope(id) {
+                entry.1 = new_tick;
+            }
+        }
+        let pois_keys: std::collections::HashSet<String> = pois.keys().cloned().collect();
+        let mut tiles = self.loaded_tiles.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, entry) in tiles.iter_mut() {
+            if in_scope(id) {
+                entry.1 = new_tick;
+            }
         }
 
+        let order = order_by_distance(focus);
+        let search = |more_addresses: &[Vec<String>], more_places: &[Vec<String>]| -> Vec<GeocodingResult> {
+            let mut results = Vec::new();
+            // Dedup key is the trimmed lowercased text plus the locality or
+            // coordinates (see `row_dedup_key`).
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (tile_id, (conn, _)) in tiles.iter().filter(|(id, _)| in_scope(id)) {
+                let postcode = words.postcode.as_deref();
+                search_addresses(conn, &words.tokens, more_addresses, postcode, &order, limit, &mut results, &mut seen);
+                if !pois_keys.contains(tile_id) {
+                    search_places(conn, &words.tokens, more_places, postcode, focus, limit, &mut results, &mut seen);
+                }
+            }
+            for (_, (conn, _)) in pois.iter().filter(|(id, _)| in_scope(id)) {
+                search_places(conn, &words.tokens, more_places, words.postcode.as_deref(), focus, limit, &mut results, &mut seen);
+            }
+            if let Some(postcode) = &words.postcode {
+                results.retain(|r| r.postcode.as_deref() == Some(postcode.as_str()));
+            }
+            results
+        };
+        let mut results = search(&[], &[]);
+
+        // Nothing matched: each word as what it may also be (`corrections`), a
+        // typo of a street type, compass point or ordinal ("stret", "forth"),
+        // or, where the indexes hold nothing like it, the nearest words they do
+        // hold ("colefax" Colfax, "pensylvania").
+        if results.is_empty() {
+            let address_tiles: Vec<&Connection> = tiles.iter().filter(|(id, _)| in_scope(id)).map(|(_, (c, _))| c).collect();
+            let place_tiles: Vec<&Connection> = pois
+                .iter()
+                .filter(|(id, _)| in_scope(id))
+                .chain(tiles.iter().filter(|(id, _)| in_scope(id) && !pois_keys.contains(*id)))
+                .map(|(_, (c, _))| c)
+                .collect();
+            let addresses = crate::tile_search::correction_groups(&address_tiles, "addresses_fts", &words.tokens);
+            let places = crate::tile_search::correction_groups(&place_tiles, "pois_fts", &words.tokens);
+            // The likeliest reading of each word first ("cosco" as Costco, not
+            // also as Coco and Cosmo), then all of them.
+            if addresses.iter().chain(&places).any(|g| !g.is_empty()) {
+                use crate::tile_search::alternatives;
+                results = search(&alternatives(&addresses, true), &alternatives(&places, true));
+                if results.is_empty() {
+                    results = search(&alternatives(&addresses, false), &alternatives(&places, false));
+                }
+            }
+        }
+
+        // A POI row that brought no street of its own gets one from the
+        // combined tile covering its cell, so the UI can show an address per
+        // POI and disambiguate same-named places. Falls back to precision+1
+        // for the dense cells that ship at higher precision.
+        for r in results.iter_mut() {
+            if r.result_type == "poi" && r.address.is_none() {
+                let conn = tiles.get(&encode_geohash(r.lat, r.lng, precision as usize)).or_else(|| {
+                    tiles.get(&encode_geohash(r.lat, r.lng, (precision + 1) as usize))
+                });
+                if let Some((c, _)) = conn {
+                    r.address = nearest_address_text(c, r.lat, r.lng);
+                }
+            }
+        }
+
+        // A name a typo away, as a whole ("starbcks"): only when nothing else
+        // matched, so a real match is never displaced.
+        if results.is_empty() {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (_, (conn, _)) in pois.iter().filter(|(id, _)| in_scope(id)) {
+                fuzzy_pois_in_tile(conn, query, limit, &mut results, &mut seen, focus);
+            }
+            if results.is_empty() {
+                for (_, (conn, _)) in tiles.iter().filter(|(id, _)| in_scope(id)) {
+                    fuzzy_pois_in_tile(conn, query, limit, &mut results, &mut seen, focus);
+                }
+            }
+        }
+
+        // An address that starts with the house number typed first comes before
+        // places (which otherwise rank above addresses), so "1 market st" heads
+        // with 1 Market Street rather than a place whose name holds the words.
+        if let Some(number) = words.tokens.first().filter(|t| t.kind == crate::tile_search::Kind::Number) {
+            let head = format!("{} ", number.text);
+            for r in results.iter_mut() {
+                if r.result_type == "address" && r.text.starts_with(&head) {
+                    r.confidence = 1.6;
+                }
+            }
+        }
+        // No house number, and words that name a street: the street. Rows on it
+        // come first, places and addresses alike, so "champs elysees" heads with
+        // the avenue's, not a clinic named after it nearer the town's centre.
+        if !words.tokens.iter().any(|t| t.kind == crate::tile_search::Kind::Number) {
+            for r in results.iter_mut() {
+                let street = if r.result_type == "address" { Some(r.text.as_str()) } else { r.address.as_deref() };
+                if street.is_some_and(|s| crate::tile_search::names_street(s, &words.tokens)) {
+                    r.confidence = r.confidence.max(1.55);
+                }
+            }
+        }
+        let distance = |r: &GeocodingResult| -> f64 {
+            focus.map_or(0.0, |(lat, lng)| {
+                let k = lat.to_radians().cos().abs().max(0.01);
+                (r.lat - lat).powi(2) + ((r.lng - lng) * k).powi(2)
+            })
+        };
+        results.sort_by(|a, b| {
+            b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal)
+                .then(distance(a).partial_cmp(&distance(b)).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        results.truncate(limit as usize);
+
+        // A search that found nothing logs at INFO and a productive one
+        // does not (`release_max_level_info` compiles `debug!` out of the
+        // shipped builds, and this runs per keystroke). The query text is
+        // user content and is left out. Counted through the guards held
+        // above: re-locking `loaded_tiles` here would deadlock, since a
+        // `std::sync::Mutex` is not reentrant (pinned by
+        // `a_search_that_matches_nothing_returns_instead_of_deadlocking`).
+        if results.is_empty() {
+            tracing::info!(
+                addr_tiles = tiles.len(),
+                poi_tiles = pois.len(),
+                tokens = query.split_whitespace().count(),
+                "forward_near: no matches"
+            );
+        }
+        results
+    }
+
+    /// Run `f` holding the gate for `key`, so that no two threads load the same
+    /// tile, or read the same directory, at once. The gate goes once nobody holds
+    /// it or waits for it.
+    fn with_gate<T>(&self, key: &str, f: impl FnOnce() -> T) -> T {
+        let gate = self.gates.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_string()).or_default().clone();
+        let out = {
+            let _held = gate.lock().unwrap_or_else(|e| e.into_inner());
+            f()
+        };
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        // The map's and this one: nobody else holds it or waits for it.
+        if Arc::strong_count(&gate) == 2 {
+            gates.remove(key);
+        }
+        out
+    }
+
+    fn ensure_tile_loaded(&self, tile_id: &str, rt: &tokio::runtime::Runtime) -> Result<(), MobileError> {
+        self.ensure_tile_within(tile_id, rt, None)
+    }
+
+    /// `ensure_tile_loaded`, downloading no part larger than `cap` bytes: the
+    /// address part then fails (`is_over_cap`), and the POI part is left.
+    fn ensure_tile_within(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<(), MobileError> {
+        self.ensure_address_tile_loaded(tile_id, rt, cap)?;
+        // The address tile is resident, but its enriched POI tile may not be:
+        // e.g. the address tile came from a cache written before the pois/
+        // family existed. Ensure the POI tile before returning, or the enriched
+        // POIs never load.
+        self.ensure_pois_best_effort(tile_id, rt, cap);
+        Ok(())
+    }
+
+    /// The address tile alone, loaded (ensure_tile_loaded without its POI tile),
+    /// downloading no more than `cap` bytes.
+    fn ensure_address_tile_loaded(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<(), MobileError> {
+        // Open already: now the most recently used, or the next tile opened could close it before the
+        // caller's search (San Francisco's 9q8zn, asked for again by "311 union street").
+        if self.touch_tile(tile_id) {
+            return Ok(());
+        }
+        self.with_gate(&format!("tile:{tile_id}"), || self.load_tile(tile_id, rt, cap))
+    }
+
+    /// The address tile `tile_id`, loaded: from disk when the copy there is
+    /// current, else downloaded first (no more than `cap` bytes). Under the
+    /// tile's gate (ensure_tile_loaded).
+    fn load_tile(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<(), MobileError> {
+        // Loaded while this caller waited for the gate.
+        if self.touch_tile(tile_id) {
+            return Ok(());
+        }
         let storage_dir = Path::new(&self.storage_path);
         let tile_path = storage_dir.join(format!("tile_{}.sqlite", tile_id));
         let meta_path = storage_dir.join(format!("tile_{}.meta", tile_id));
@@ -1215,9 +1733,7 @@ impl TileGeocoder {
                 .map(|s| s.trim().to_string());
             match (&expected, &cached_version) {
                 (Some(exp), Some(c)) if !exp.is_empty() && exp == c => {
-                    self.load_tile_from_disk(tile_id, tile_path.to_str().unwrap_or_default())?;
-                    self.ensure_pois_best_effort(tile_id, rt);
-                    return Ok(());
+                    return self.load_tile_from_disk(tile_id, tile_path.to_str().unwrap_or_default());
                 }
                 _ => {
                     tracing::debug!(
@@ -1230,16 +1746,240 @@ impl TileGeocoder {
             }
         }
 
-        self.download_tile(tile_id, rt)?;
-        self.load_tile_from_disk(tile_id, tile_path.to_str().unwrap_or_default())?;
-        self.ensure_pois_best_effort(tile_id, rt);
-        Ok(())
+        self.download_tile_within(tile_id, rt, cap)?;
+        self.load_tile_from_disk(tile_id, tile_path.to_str().unwrap_or_default())
+    }
+
+    /// The compact files' manifest: kept for COMPACT_MANIFEST_TTL, asked again
+    /// after that, and not again for COMPACT_MANIFEST_RETRY when it could not be
+    /// had. None while the compact files are off.
+    fn compact_manifest(&self, rt: &tokio::runtime::Runtime) -> Option<Arc<crate::compact::Manifest>> {
+        if let Some(kept) = self.kept_compact_manifest() {
+            return kept;
+        }
+        // Asked for once, however many tiles are loading at the time.
+        self.with_gate("compact-manifest", || {
+            if let Some(kept) = self.kept_compact_manifest() {
+                return kept;
+            }
+            let url = format!("{}/{}", self.base_url, COMPACT_MANIFEST);
+            let fetched = rt.block_on(async {
+                let resp = self.client.get(&url).send().await.map_err(|e| e.to_string())?;
+                let resp = resp.error_for_status().map_err(|e| e.to_string())?;
+                resp.json::<crate::compact::Manifest>().await.map_err(|e| e.to_string())
+            });
+            let mut st = self.compact.lock().unwrap_or_else(|e| e.into_inner());
+            st.checked = Some(std::time::Instant::now());
+            match fetched {
+                Ok(m) => {
+                    tracing::info!("Compact files: manifest read ({})",
+                        m.families.iter().map(|(k, f)| format!("{k} {}", f.version)).collect::<Vec<_>>().join(", "));
+                    st.manifest = Some(Arc::new(m))
+                }
+                // A manifest read before stays in use: its packs are still there.
+                Err(e) => tracing::debug!("Compact manifest not read: {}", e),
+            }
+            st.manifest.clone()
+        })
+    }
+
+    /// The compact manifest when it is not to be asked for now: Some(None) while
+    /// the compact files are off, Some(what is kept) inside COMPACT_MANIFEST_TTL or,
+    /// after a failure, COMPACT_MANIFEST_RETRY. None when it is due.
+    fn kept_compact_manifest(&self) -> Option<Option<Arc<crate::compact::Manifest>>> {
+        let st = self.compact.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.enabled {
+            return Some(None);
+        }
+        let checked = st.checked?;
+        let wait = if st.manifest.is_some() { COMPACT_MANIFEST_TTL } else { COMPACT_MANIFEST_RETRY };
+        (checked.elapsed() < wait).then(|| st.manifest.clone())
+    }
+
+    /// The tile manifest's cells, sorted (how the name index numbers them), with its tiles_version.
+    fn names_cells(&self) -> Option<(String, Arc<Vec<String>>)> {
+        let (version, tiles) = {
+            let manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+            let m = manifest.as_ref()?;
+            {
+                let st = self.names.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((v, cells)) = &st.cells {
+                    if *v == m.tiles_version {
+                        return Some((v.clone(), cells.clone()));
+                    }
+                }
+            }
+            (m.tiles_version.clone(), m.tiles.iter().cloned().collect::<Vec<String>>())
+        };
+        let mut sorted = tiles;
+        sorted.sort_unstable();
+        let cells = Arc::new(sorted);
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).cells = Some((version.clone(), cells.clone()));
+        Some((version, cells))
+    }
+
+    /// The name index's manifest: kept for COMPACT_MANIFEST_TTL, asked again after that, and not
+    /// again for COMPACT_MANIFEST_RETRY when it could not be had.
+    fn names_manifest(&self, rt: &tokio::runtime::Runtime) -> Option<Arc<NamesManifest>> {
+        let kept = || -> Option<Option<Arc<NamesManifest>>> {
+            let st = self.names.lock().unwrap_or_else(|e| e.into_inner());
+            let checked = st.checked?;
+            let wait = if st.manifest.is_some() { COMPACT_MANIFEST_TTL } else { COMPACT_MANIFEST_RETRY };
+            (checked.elapsed() < wait).then(|| st.manifest.clone())
+        };
+        if let Some(k) = kept() {
+            return k;
+        }
+        self.with_gate("names-manifest", || {
+            if let Some(k) = kept() {
+                return k;
+            }
+            let url = format!("{}/{}", self.base_url, crate::name_index::MANIFEST);
+            let fetched = rt.block_on(async {
+                let resp = self.client.get(&url).send().await.map_err(|e| e.to_string())?;
+                let resp = resp.error_for_status().map_err(|e| e.to_string())?;
+                resp.json::<NamesManifest>().await.map_err(|e| e.to_string())
+            });
+            let mut st = self.names.lock().unwrap_or_else(|e| e.into_inner());
+            st.checked = Some(std::time::Instant::now());
+            match fetched {
+                Ok(m) => {
+                    if st.manifest.as_ref().is_some_and(|old| old.version != m.version) {
+                        st.headers.clear();
+                    }
+                    st.manifest = Some(Arc::new(m));
+                }
+                // A manifest read before stays in use: its packs are never overwritten.
+                Err(e) => tracing::debug!("Name index manifest not read: {}", e),
+            }
+            st.manifest.clone()
+        })
+    }
+
+    /// `ensure_tiles_loaded_by_ids` with an optional cap a part: ids the manifest
+    /// doesn't hold are soft misses, and an id given twice is loaded once.
+    fn tiles_by_ids(&self, tile_ids: Vec<String>, cap: Option<u64>) -> Result<u32, MobileError> {
+        if !self.has_manifest() {
+            return Err(MobileError::StorageError(
+                "Tile manifest not loaded".to_string(),
+            ));
+        }
+        let known: Vec<String> = {
+            let manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(manifest) = manifest.as_ref() else {
+                return Ok(0);
+            };
+            let mut seen = std::collections::HashSet::new();
+            tile_ids.into_iter().filter(|id| manifest.tiles.contains(id) && seen.insert(id.clone())).collect()
+        };
+        Ok(self.load_tiles(&known, crate::location::get_shared_runtime(), cap))
+    }
+
+    /// A pack's header and directory (8 KB), read once a version.
+    fn names_header(&self, rt: &tokio::runtime::Runtime, manifest: &NamesManifest, base: &str, pack: u32) -> Result<Arc<Vec<u8>>, String> {
+        let key = (manifest.version.clone(), pack);
+        let kept = || self.names.lock().unwrap_or_else(|e| e.into_inner()).headers.get(&key).cloned();
+        if let Some(h) = kept() {
+            return Ok(h);
+        }
+        self.with_gate(&format!("names:{}:{pack}", manifest.version), || {
+            if let Some(h) = kept() {
+                return Ok(h);
+            }
+            let url = format!("{base}{pack:02x}.bin");
+            let header = rt.block_on(crate::compact::fetch_range(&self.client, &url, 0, crate::name_index::HEADER_BYTES as u64 - 1))?;
+            crate::name_index::slot_range(&header, 0)?;
+            let header = Arc::new(header);
+            self.names.lock().unwrap_or_else(|e| e.into_inner()).headers.insert(key.clone(), header.clone());
+            Ok(header)
+        })
+    }
+
+    /// A compact cell of `family` ("areas" or "places") for `cell_id`, when the
+    /// compact files are on, were built from `source_version` (the version of the
+    /// published files the app has), hold the cell, and it is no larger than
+    /// `cap`. Missing otherwise and on any failure: the caller downloads the file
+    /// itself, unless the cell was too large.
+    fn compact_cell(
+        &self,
+        family: &str,
+        kind: u8,
+        cell_id: &str,
+        source_version: &str,
+        rt: &tokio::runtime::Runtime,
+        cap: Option<u64>,
+    ) -> CompactCell {
+        if cell_id.len() < 4 || !cell_id.is_char_boundary(3) || source_version.is_empty() {
+            return CompactCell::Missing;
+        }
+        let Some(manifest) = self.compact_manifest(rt) else {
+            return CompactCell::Missing;
+        };
+        let Some(fam) = manifest.families.get(family) else {
+            return CompactCell::Missing;
+        };
+        if fam.source_version != source_version {
+            tracing::debug!("Compact {} built from {:?}, the app has {:?}", family, fam.source_version, source_version);
+            return CompactCell::Missing;
+        }
+        let region_id = &cell_id[..3];
+        let Some(region) = fam.regions.get(region_id) else {
+            return CompactCell::Missing;
+        };
+        let url = versioned(format!("{}/{}{}.bin", self.base_url, fam.path, region_id), &fam.version);
+        let key = (family.to_string(), region_id.to_string());
+        // Tiles loaded side by side are mostly in one region: its directory is read once.
+        let entries = self.with_gate(&format!("dir:{family}:{region_id}"), || {
+            let cached = {
+                let st = self.compact.lock().unwrap_or_else(|e| e.into_inner());
+                st.directories.get(&key).filter(|(sha, _)| sha == &region.sha256).map(|(_, e)| e.clone())
+            };
+            match cached {
+                Some(e) => Some(e),
+                None => match rt.block_on(crate::compact::fetch_directory(&self.client, &url, region)) {
+                    Ok(e) => {
+                        let e = Arc::new(e);
+                        let mut st = self.compact.lock().unwrap_or_else(|e| e.into_inner());
+                        st.directories.insert(key, (region.sha256.clone(), e.clone()));
+                        Some(e)
+                    }
+                    Err(e) => {
+                        tracing::warn!("Compact {} region {} not read: {}", family, region_id, e);
+                        None
+                    }
+                },
+            }
+        });
+        let Some(entry) = entries.as_ref().and_then(|entries| entries.iter().find(|e| e.cell == cell_id)) else {
+            return CompactCell::Missing;
+        };
+        if cap.is_some_and(|cap| u64::from(entry.length) > cap) {
+            return CompactCell::TooLarge(entry.length);
+        }
+        match rt.block_on(crate::compact::fetch_cell(&self.client, &url, entry)) {
+            Ok(payload) if payload.get(5) == Some(&kind) => CompactCell::Fetched(payload, entry.length),
+            Ok(payload) => {
+                tracing::warn!("Compact {} cell {} is of kind {:?}", family, cell_id, payload.get(5));
+                CompactCell::Missing
+            }
+            Err(e) => {
+                tracing::warn!("Compact {} cell {} not read: {}", family, cell_id, e);
+                CompactCell::Missing
+            }
+        }
     }
 
     /// Download a tile from CDN
+    #[cfg(test)]
     fn download_tile(&self, tile_id: &str, rt: &tokio::runtime::Runtime) -> Result<(), MobileError> {
-        // Extract URL before any async operations to avoid holding lock across await
-        let url = {
+        self.download_tile_within(tile_id, rt, None)
+    }
+
+    /// `download_tile`, of no more than `cap` bytes.
+    fn download_tile_within(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<(), MobileError> {
+        // The URL, and the `updated_at` it belongs to, before any async
+        // operations to avoid holding the lock across an await.
+        let (url, manifest_version, tiles_version) = {
             let manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
             let manifest = manifest.as_ref().ok_or_else(|| {
                 MobileError::StorageError("Tile manifest not loaded".to_string())
@@ -1251,7 +1991,16 @@ impl TileGeocoder {
 
             // Tile URL is always `<base>/tiles/<tile_id>.sqlite.zst`;
             // no per-tile filename map needed.
-            format!("{}/tiles/{}.sqlite.zst", self.base_url, tile_id)
+            let version = if manifest.tiles_version.is_empty() {
+                &manifest.updated_at
+            } else {
+                &manifest.tiles_version
+            };
+            (
+                versioned(format!("{}/tiles/{}.sqlite.zst", self.base_url, tile_id), version),
+                manifest.updated_at.clone(),
+                manifest.tiles_version.clone(),
+            )
         }; // Lock is released here
 
         tracing::debug!("Downloading tile {} from {}", tile_id, url);
@@ -1262,20 +2011,44 @@ impl TileGeocoder {
                 .map_err(|e| MobileError::StorageError(e.to_string()))?;
         }
 
+        // The same file built from its compact cell: an eighth of the bytes.
+        let compact = self.compact_cell("areas", crate::compact::KIND_AREA, tile_id, &tiles_version, rt, cap);
+        if let CompactCell::TooLarge(n) = compact {
+            return Err(over_cap(&format!("tile {tile_id}'s compact cell"), n.into(), cap));
+        }
+        if let CompactCell::Fetched(cell, fetched) = compact {
+            let tile_path = storage_dir.join(format!("tile_{}.sqlite", tile_id));
+            let started = std::time::Instant::now();
+            match crate::compact::write_db(&tile_path, &cell) {
+                Ok((addresses, places)) => {
+                    let meta_path = storage_dir.join(format!("tile_{}.meta", tile_id));
+                    if let Err(e) = std::fs::write(&meta_path, &manifest_version) {
+                        tracing::debug!("Failed to write meta sidecar for tile {}: {}", tile_id, e);
+                    }
+                    // While the compact files are being tried: what a cell costs here.
+                    tracing::info!("Tile {} from its compact cell: {} bytes fetched, {} addresses and {} places written in {} ms",
+                        tile_id, fetched, addresses, places, started.elapsed().as_millis());
+                    return Ok(());
+                }
+                Err(e) => tracing::warn!("Tile {} not written from its compact cell: {}", tile_id, e),
+            }
+        }
+
         let client = &self.client;
         let mut last_err = None;
         let bytes = rt.block_on(async {
             for attempt in 1..=3 {
                 match client.get(&url).send().await {
                     Ok(resp) if resp.status().is_success() => {
-                        match resp.bytes().await {
-                            Ok(b) => return Ok(b),
-                            Err(e) => {
+                        match body_within(resp, cap).await {
+                            Body::Read(b) => return Ok(b),
+                            Body::TooLarge(n) => return Err(over_cap(&format!("tile {tile_id}"), n, cap)),
+                            Body::Failed(e) => {
                                 tracing::debug!(
-                                    "Tile {} attempt {}/3: body read failed: {:?}",
+                                    "Tile {} attempt {}/3: body read failed: {}",
                                     tile_id, attempt, e
                                 );
-                                last_err = Some(format!("{:?}", e));
+                                last_err = Some(e);
                             }
                         }
                     }
@@ -1304,21 +2077,13 @@ impl TileGeocoder {
             ))
         })?;
 
-        let decompressed = zstd::decode_all(bytes.as_ref())
-            .map_err(|e| MobileError::StorageError(format!("Decompression failed: {}", e)))?;
-
         let tile_path = storage_dir.join(format!("tile_{}.sqlite", tile_id));
-        std::fs::write(&tile_path, &decompressed)
-            .map_err(|e| MobileError::StorageError(e.to_string()))?;
+        let decompressed = write_decompressed(bytes.as_ref(), &tile_path)?;
 
         // Cache-validation sidecar: holds the manifest's `updated_at`
         // value at the time of download. `ensure_tile_loaded` and the
         // prewarm path compare it to the current manifest's value;
         // a mismatch flags the tile as stale and forces a re-download.
-        let manifest_version = {
-            let manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
-            manifest.as_ref().map(|m| m.updated_at.clone()).unwrap_or_default()
-        };
         let meta_path = storage_dir.join(format!("tile_{}.meta", tile_id));
         if let Err(e) = std::fs::write(&meta_path, &manifest_version) {
             tracing::debug!("Failed to write meta sidecar for tile {}: {}", tile_id, e);
@@ -1328,10 +2093,68 @@ impl TileGeocoder {
             "Downloaded tile {} ({} bytes compressed, {} bytes decompressed)",
             tile_id,
             bytes.len(),
-            decompressed.len()
+            decompressed
         );
 
         Ok(())
+    }
+
+    /// Tiles loaded at once by `load_tiles`. On a slow phone over Wi-Fi, four
+    /// areas of nine tiles from compact cells took 3.0 to 3.4 s with six, 3.7
+    /// to 3.9 s with four: much of a cell's time is now its request. A cell
+    /// being written holds its payload, about 8 MB at the largest.
+    const LOAD_WORKERS: usize = 6;
+
+    /// Load `tile_ids` and their POI tiles, up to [`Self::LOAD_WORKERS`] at a
+    /// time: each address tile, then each POI tile, a job of its own, so that a
+    /// worker done with a small cell takes the next one, whichever it is. How many
+    /// address tiles loaded. With `cap`, no part larger than that is downloaded
+    /// (an address part over it is not loaded, and not counted).
+    fn load_tiles(&self, tile_ids: &[String], rt: &tokio::runtime::Runtime, cap: Option<u64>) -> u32 {
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+        let with_pois: Vec<&String> = {
+            let manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+            manifest.as_ref().map(|m| tile_ids.iter().filter(|id| m.pois.contains(*id)).collect()).unwrap_or_default()
+        };
+        let jobs: Vec<(&String, bool)> =
+            tile_ids.iter().map(|id| (id, false)).chain(with_pois.into_iter().map(|id| (id, true))).collect();
+        let run = |&(tile_id, pois): &(&String, bool)| -> bool {
+            if pois {
+                if let Err(e) = self.ensure_pois_tile_within(tile_id, rt, cap) {
+                    tracing::warn!("POI tile load failed: {}", e);
+                }
+                return false;
+            }
+            match self.ensure_address_tile_loaded(tile_id, rt, cap) {
+                Ok(()) => true,
+                Err(e) if is_over_cap(&e) => {
+                    tracing::info!("Tile {} left: {}", tile_id, e);
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!("Skipping tile {}: {}", tile_id, e);
+                    false
+                }
+            }
+        };
+        let workers = jobs.len().min(Self::LOAD_WORKERS);
+        if workers <= 1 {
+            return jobs.iter().filter(|job| run(job)).count() as u32;
+        }
+        let next = AtomicUsize::new(0);
+        let loaded = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if run(job) {
+                            loaded.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        loaded.into_inner()
     }
 
     /// Soft cap on tile DB handles kept in memory. Each ~3 MB
@@ -1351,24 +2174,37 @@ impl TileGeocoder {
     /// is under [`Self::MAX_LOADED_TILES`]. Must be called with no
     /// outer lock on `loaded_tiles` held.
     fn evict_excess_tiles(&self) {
-        let mut tiles = self.loaded_tiles.lock().unwrap_or_else(|e| e.into_inner());
-        while tiles.len() > Self::MAX_LOADED_TILES {
-            let oldest = tiles
-                .iter()
-                .min_by_key(|(_, (_, tick))| *tick)
-                .map(|(k, _)| k.clone());
-            if let Some(key) = oldest {
-                tiles.remove(&key);
-            } else {
-                break;
+        evict_oldest(&mut self.loaded_tiles.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// Mark the open address tile `tile_id` as just used, so the next eviction
+    /// closes another; false when it is not open.
+    fn touch_tile(&self, tile_id: &str) -> bool {
+        let tick = self.next_lru_tick();
+        match self.loaded_tiles.lock().unwrap_or_else(|e| e.into_inner()).get_mut(tile_id) {
+            Some(entry) => {
+                entry.1 = tick;
+                true
             }
+            None => false,
+        }
+    }
+
+    /// [`Self::touch_tile`] for a POI tile.
+    fn touch_pois(&self, tile_id: &str) -> bool {
+        let tick = self.next_lru_tick();
+        match self.loaded_pois.lock().unwrap_or_else(|e| e.into_inner()).get_mut(tile_id) {
+            Some(entry) => {
+                entry.1 = tick;
+                true
+            }
+            None => false,
         }
     }
 
     /// Load a tile from disk into memory.
     fn load_tile_from_disk(&self, tile_id: &str, path: &str) -> Result<(), MobileError> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| MobileError::StorageError(e.to_string()))?;
+        let conn = open_indexed(path, "addresses_fts")?;
 
         let tick = self.next_lru_tick();
         self.loaded_tiles
@@ -1384,6 +2220,8 @@ impl TileGeocoder {
 
     /// Shared download core: GET (3× retry) → zstd-decompress → write the
     /// sqlite file + a `.meta` sidecar holding `version` for cache validation.
+    /// No more than `cap` bytes.
+    #[allow(clippy::too_many_arguments)]
     fn fetch_decompress_to(
         &self,
         url: &str,
@@ -1392,6 +2230,7 @@ impl TileGeocoder {
         version: &str,
         label: &str,
         rt: &tokio::runtime::Runtime,
+        cap: Option<u64>,
     ) -> Result<(), MobileError> {
         let storage_dir = Path::new(&self.storage_path);
         if !storage_dir.exists() {
@@ -1403,9 +2242,10 @@ impl TileGeocoder {
         let bytes = rt.block_on(async {
             for attempt in 1..=3 {
                 match client.get(url).send().await {
-                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                        Ok(b) => return Ok(b),
-                        Err(e) => last_err = Some(format!("{:?}", e)),
+                    Ok(resp) if resp.status().is_success() => match body_within(resp, cap).await {
+                        Body::Read(b) => return Ok(b),
+                        Body::TooLarge(n) => return Err(over_cap(label, n, cap)),
+                        Body::Failed(e) => last_err = Some(e),
                     },
                     Ok(resp) => last_err = Some(format!("HTTP {}", resp.status())),
                     Err(e) => last_err = Some(format!("{:?}", e)),
@@ -1418,26 +2258,33 @@ impl TileGeocoder {
                 last_err.unwrap_or_else(|| "unknown error".to_string()),
             ))
         })?;
-        let decompressed = zstd::decode_all(bytes.as_ref())
-            .map_err(|e| MobileError::StorageError(format!("Decompression failed: {}", e)))?;
-        std::fs::write(sqlite_path, &decompressed)
-            .map_err(|e| MobileError::StorageError(e.to_string()))?;
+        let decompressed = write_decompressed(bytes.as_ref(), sqlite_path)?;
         if let Err(e) = std::fs::write(meta_path, version) {
             tracing::debug!("Failed to write meta sidecar for {}: {}", label, e);
         }
         tracing::debug!(
             "Downloaded {} ({} bytes compressed, {} bytes decompressed)",
-            label, bytes.len(), decompressed.len()
+            label, bytes.len(), decompressed
         );
         Ok(())
     }
 
     /// Ensure the enriched POI tile (`pois/<id>`) is loaded, downloading if the
-    /// on-disk copy is missing or stale vs the manifest's `pois_version`.
-    /// Parallel to `ensure_tile_loaded` but keyed off the pois family, so a POI
-    /// refresh never invalidates cached address tiles.
-    fn ensure_pois_tile_loaded(&self, tile_id: &str, rt: &tokio::runtime::Runtime) -> Result<(), MobileError> {
-        if self.loaded_pois.lock().unwrap_or_else(|e| e.into_inner()).contains_key(tile_id) {
+    /// on-disk copy is missing or stale vs the manifest's `pois_version`, no more
+    /// than `cap` bytes. Parallel to `ensure_tile_loaded` but keyed off the pois
+    /// family, so a POI refresh never invalidates cached address tiles.
+    fn ensure_pois_tile_within(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<(), MobileError> {
+        if self.touch_pois(tile_id) {
+            return Ok(());
+        }
+        self.with_gate(&format!("poi:{tile_id}"), || self.load_pois_tile(tile_id, rt, cap))
+    }
+
+    /// The POI tile `tile_id`, loaded, downloading no more than `cap` bytes.
+    /// Under the tile's gate (ensure_pois_tile_within).
+    fn load_pois_tile(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<(), MobileError> {
+        // Loaded while this caller waited for the gate.
+        if self.touch_pois(tile_id) {
             return Ok(());
         }
         let storage_dir = Path::new(&self.storage_path);
@@ -1467,16 +2314,34 @@ impl TileGeocoder {
             if !m.pois.contains(tile_id) {
                 return Err(MobileError::StorageError(format!("No POI tile: {}", tile_id)));
             }
-            (format!("{}/pois/{}.sqlite.zst", self.base_url, tile_id), m.pois_version.clone())
+            (
+                versioned(format!("{}/pois/{}.sqlite.zst", self.base_url, tile_id), &m.pois_version),
+                m.pois_version.clone(),
+            )
         };
-        self.fetch_decompress_to(&url, &tile_path, &meta_path, &version, &format!("poi tile {}", tile_id), rt)?;
+        let compact = self.compact_cell("places", crate::compact::KIND_PLACES, tile_id, &version, rt, cap);
+        if let CompactCell::TooLarge(n) = compact {
+            return Err(over_cap(&format!("POI tile {tile_id}'s compact cell"), n.into(), cap));
+        }
+        if let CompactCell::Fetched(cell, fetched) = compact {
+            let started = std::time::Instant::now();
+            match crate::compact::write_db(&tile_path, &cell) {
+                Ok((_, places)) => {
+                    let _ = std::fs::write(&meta_path, &version);
+                    tracing::info!("POI tile {} from its compact cell: {} bytes fetched, {} places written in {} ms",
+                        tile_id, fetched, places, started.elapsed().as_millis());
+                    return self.load_pois_from_disk(tile_id, tile_path.to_str().unwrap_or_default());
+                }
+                Err(e) => tracing::warn!("POI tile {} not written from its compact cell: {}", tile_id, e),
+            }
+        }
+        self.fetch_decompress_to(&url, &tile_path, &meta_path, &version, &format!("poi tile {}", tile_id), rt, cap)?;
         self.load_pois_from_disk(tile_id, tile_path.to_str().unwrap_or_default())
     }
 
     /// Load a POI tile from disk into the `loaded_pois` map (LRU-capped).
     fn load_pois_from_disk(&self, tile_id: &str, path: &str) -> Result<(), MobileError> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| MobileError::StorageError(e.to_string()))?;
+        let conn = open_indexed(path, "pois_fts")?;
         let tick = self.next_lru_tick();
         self.loaded_pois
             .lock()
@@ -1488,24 +2353,13 @@ impl TileGeocoder {
 
     /// LRU eviction for the POI tile map (mirrors `evict_excess_tiles`).
     fn evict_excess_pois(&self) {
-        let mut tiles = self.loaded_pois.lock().unwrap_or_else(|e| e.into_inner());
-        while tiles.len() > Self::MAX_LOADED_TILES {
-            let oldest = tiles
-                .iter()
-                .min_by_key(|(_, (_, tick))| *tick)
-                .map(|(k, _)| k.clone());
-            if let Some(key) = oldest {
-                tiles.remove(&key);
-            } else {
-                break;
-            }
-        }
+        evict_oldest(&mut self.loaded_pois.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// Best-effort: load the enriched POI tile alongside the address tile when
     /// the manifest advertises one for this cell. Failures are logged, not
     /// fatal: the combined tile's own (OSM) pois remain a fallback.
-    fn ensure_pois_best_effort(&self, tile_id: &str, rt: &tokio::runtime::Runtime) {
+    fn ensure_pois_best_effort(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) {
         let has = self
             .manifest
             .lock()
@@ -1514,8 +2368,10 @@ impl TileGeocoder {
             .map(|m| m.pois.contains(tile_id))
             .unwrap_or(false);
         if has {
-            if let Err(e) = self.ensure_pois_tile_loaded(tile_id, rt) {
-                tracing::warn!("POI tile load failed: {}", e);
+            match self.ensure_pois_tile_within(tile_id, rt, cap) {
+                Err(e) if is_over_cap(&e) => tracing::info!("POI tile left: {}", e),
+                Err(e) => tracing::warn!("POI tile load failed: {}", e),
+                Ok(()) => {}
             }
         }
     }
@@ -1532,31 +2388,161 @@ impl TileGeocoder {
     /// decompress on first use. Returns the on-disk path on success,
     /// `Ok(None)` on a 404 (city has no shard: small cities without
     /// OpenAddresses coverage) so the caller can soft-fall-back.
+    ///
+    /// A shard names tiles, so one of an earlier build can name tiles that are
+    /// gone (a dense cell is split into its children). One that is not of the
+    /// manifest's `addr_version` is downloaded again, and used as it is while
+    /// that fails.
+    ///
+    /// A shard is only read where it is, and put in place whole, by rename (a
+    /// download here, a folded copy in `fold_kept_shard`). One writer of a
+    /// town's shard at a time (the gate "shard:<id>").
     fn ensure_city_shard_on_disk(
         &self,
         geoname_id: i64,
     ) -> Result<Option<std::path::PathBuf>, MobileError> {
         let path = self.city_shard_path(geoname_id);
-        if path.exists() {
-            return Ok(Some(path));
-        }
-        let shard_dir = path.parent().ok_or_else(|| {
-            MobileError::StorageError("city shard path has no parent".to_string())
-        })?;
-        if !shard_dir.exists() {
-            std::fs::create_dir_all(shard_dir)
-                .map_err(|e| MobileError::StorageError(e.to_string()))?;
+        let meta_path = path.with_extension("meta");
+        let version = self
+            .manifest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|m| m.addr_version.clone())
+            .unwrap_or_default();
+
+        let gate = format!("shard:{geoname_id}");
+        // A journal beside a shard was left by a build that folded shards in
+        // place and stopped mid-write: the shard may be half written, and the
+        // journal would refuse every read. Both go, and the shard is downloaded
+        // again.
+        let journal = path.with_extension("sqlite-journal");
+        if journal.exists() {
+            self.with_gate(&gate, || {
+                for file in [&path, &journal, &meta_path] {
+                    let _ = std::fs::remove_file(file);
+                }
+            });
         }
 
-        let url = format!("{}/addr/{}.sqlite.zst", self.base_url, geoname_id);
+        let kept = path.exists();
+        if kept {
+            let current = version.is_empty()
+                || std::fs::read_to_string(&meta_path).is_ok_and(|v| v.trim() == version);
+            let just_failed = self
+                .shard_refresh_failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&geoname_id)
+                .is_some_and(|at| at.elapsed() < SHARD_REFRESH_PAUSE);
+            if current || just_failed {
+                return Ok(Some(path));
+            }
+        }
+
+        let url = versioned(format!("{}/addr/{}.sqlite.zst", self.base_url, geoname_id), &version);
+        match self.download_city_shard(geoname_id, &url, kept) {
+            Ok(Some(data)) => {
+                let io = |e: std::io::Error| MobileError::StorageError(e.to_string());
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir).map_err(io)?;
+                }
+                self.with_gate(&gate, || -> Result<(), MobileError> {
+                    let tmp = path.with_extension("sqlite.tmp");
+                    std::fs::write(&tmp, &data).map_err(io)?;
+                    std::fs::rename(&tmp, &path).map_err(io)?;
+                    if let Err(e) = std::fs::write(&meta_path, &version) {
+                        tracing::debug!("Failed to write meta sidecar for shard {}: {}", geoname_id, e);
+                    }
+                    Ok(())
+                })?;
+                tracing::debug!(
+                    "Downloaded city shard {} ({} bytes decompressed)",
+                    geoname_id,
+                    data.len()
+                );
+                Ok(Some(path))
+            }
+            Ok(None) => {
+                if kept {
+                    self.with_gate(&gate, || {
+                        let _ = std::fs::remove_file(&path);
+                        let _ = std::fs::remove_file(&meta_path);
+                    });
+                }
+                Ok(None)
+            }
+            Err(e) if kept => {
+                tracing::debug!("city shard {} not refreshed: {}", geoname_id, e);
+                self.shard_refresh_failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(geoname_id, std::time::Instant::now());
+                Ok(Some(path))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Folds a shard's names (tile_search::fold_index) the first time it is
+    /// read: a copy is folded and put in its place. One writer of a town's shard
+    /// at a time, and after a failure not again for a while: every lookup would
+    /// copy the file and fail again.
+    fn fold_kept_shard(&self, geoname_id: i64, path: &Path) {
+        let failed = self
+            .shard_fold_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&geoname_id)
+            .is_some_and(|at| at.elapsed() < SHARD_REFRESH_PAUSE);
+        if failed {
+            return;
+        }
+        self.with_gate(&format!("shard:{geoname_id}"), || {
+            // Another lookup may have put a folded one in place meanwhile.
+            let folded = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map(|c| crate::tile_search::is_folded(&c))
+                .unwrap_or(true);
+            if folded {
+                return;
+            }
+            let tmp = path.with_extension("sqlite.fold");
+            let done = std::fs::copy(path, &tmp)
+                .map_err(|e| e.to_string())
+                .and_then(|_| fold_shard_file(&tmp))
+                .and_then(|_| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
+            if let Err(e) = done {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!("city shard {} not folded: {}", geoname_id, e);
+                self.shard_fold_failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(geoname_id, std::time::Instant::now());
+            }
+        });
+    }
+
+    /// GET and decompress one shard. `Ok(None)` on a 404. With a copy already
+    /// on disk (`kept`) one short attempt is enough: a search is waiting.
+    fn download_city_shard(
+        &self,
+        geoname_id: i64,
+        url: &str,
+        kept: bool,
+    ) -> Result<Option<Vec<u8>>, MobileError> {
         tracing::debug!("Downloading city shard {} from {}", geoname_id, url);
         let rt = crate::location::get_shared_runtime();
         let client = &self.client;
+        let attempts = if kept { 1 } else { 3 };
 
         let mut last_err: Option<String> = None;
         let bytes_or_404: Option<Vec<u8>> = rt.block_on(async {
-            for attempt in 1..=3 {
-                match client.get(&url).send().await {
+            for attempt in 1..=attempts {
+                let mut request = client.get(url);
+                if kept {
+                    request = request.timeout(SHARD_REFRESH_TIMEOUT);
+                }
+                match request.send().await {
                     Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
                         // Soft miss: not every city in the cities tiers has
                         // OpenAddresses coverage.
@@ -1570,9 +2556,10 @@ impl TileGeocoder {
                         Ok(b) => return Ok(Some(b.to_vec())),
                         Err(e) => {
                             tracing::debug!(
-                                "city shard {} attempt {}/3: body read failed: {:?}",
+                                "city shard {} attempt {}/{}: body read failed: {:?}",
                                 geoname_id,
                                 attempt,
+                                attempts,
                                 e
                             );
                             last_err = Some(format!("{:?}", e));
@@ -1581,24 +2568,26 @@ impl TileGeocoder {
                     Ok(resp) => {
                         let status = resp.status();
                         tracing::debug!(
-                            "city shard {} attempt {}/3: HTTP {}",
+                            "city shard {} attempt {}/{}: HTTP {}",
                             geoname_id,
                             attempt,
+                            attempts,
                             status
                         );
                         last_err = Some(format!("HTTP {}", status));
                     }
                     Err(e) => {
                         tracing::debug!(
-                            "city shard {} attempt {}/3: request failed: {:?}",
+                            "city shard {} attempt {}/{}: request failed: {:?}",
                             geoname_id,
                             attempt,
+                            attempts,
                             e
                         );
                         last_err = Some(format!("{:?}", e));
                     }
                 }
-                if attempt < 3 {
+                if attempt < attempts {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64))
                         .await;
                 }
@@ -1611,17 +2600,9 @@ impl TileGeocoder {
         let Some(bytes) = bytes_or_404 else {
             return Ok(None);
         };
-
-        let decompressed = zstd::decode_all(bytes.as_slice())
-            .map_err(|e| MobileError::StorageError(format!("Decompression failed: {}", e)))?;
-        std::fs::write(&path, &decompressed)
-            .map_err(|e| MobileError::StorageError(e.to_string()))?;
-        tracing::debug!(
-            "Downloaded city shard {} ({} bytes decompressed)",
-            geoname_id,
-            decompressed.len()
-        );
-        Ok(Some(path))
+        zstd::decode_all(bytes.as_slice())
+            .map(Some)
+            .map_err(|e| MobileError::StorageError(format!("Decompression failed: {}", e)))
     }
 
     /// Open every tile_*.sqlite under storage_path that isn't already in
@@ -1693,7 +2674,7 @@ impl TileGeocoder {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
             let Some(path_str) = path.to_str() else { continue };
             // Address tiles `tile_<id>.sqlite`, POI tiles `poi_<id>.sqlite`
-            // (see download_tile / ensure_pois_tile_loaded). Each validates its
+            // (see download_tile / ensure_pois_tile_within). Each validates its
             // own `.meta` sidecar against the matching manifest version.
             if let Some(tile_id) = name.strip_prefix("tile_").and_then(|s| s.strip_suffix(".sqlite")) {
                 if already_loaded.contains(tile_id) {
@@ -1777,19 +2758,7 @@ impl TileGeocoder {
     /// Create a new tile geocoder with the default CDN URL
     #[uniffi::constructor]
     pub fn new(storage_path: String) -> Self {
-        Self {
-            base_url: "https://geocoding.pingolin.com".to_string(),
-            storage_path,
-            manifest: Arc::new(Mutex::new(None)),
-            loaded_tiles: Arc::new(Mutex::new(HashMap::new())),
-            loaded_pois: Arc::new(Mutex::new(HashMap::new())),
-            tile_lru_tick: Arc::new(Mutex::new(0)),
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .build()
-                .unwrap_or_default(),
-        }
+        Self::with_base_url(storage_path, CDN_URL.to_string())
     }
 
     /// Create a new tile geocoder with a custom base URL
@@ -1802,12 +2771,103 @@ impl TileGeocoder {
             loaded_tiles: Arc::new(Mutex::new(HashMap::new())),
             loaded_pois: Arc::new(Mutex::new(HashMap::new())),
             tile_lru_tick: Arc::new(Mutex::new(0)),
-            client: reqwest::Client::builder()
+            client: crate::tls::http_client_builder()
                 .timeout(std::time::Duration::from_secs(60))
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .build()
                 .unwrap_or_default(),
+            shard_refresh_failed: Mutex::new(HashMap::new()),
+            shard_fold_failed: Mutex::new(HashMap::new()),
+            compact: Mutex::new(CompactState { enabled: COMPACT_FILES_ENABLED, ..Default::default() }),
+            names: Mutex::new(NameIndexState { enabled: NAME_INDEX_ENABLED, ..Default::default() }),
+            gates: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Take area and place files as compact cells where they can be had (smaller
+    /// downloads, the same files on disk), or not. Off by default.
+    pub fn set_compact_files(&self, enabled: bool) {
+        self.compact.lock().unwrap_or_else(|e| e.into_inner()).enabled = enabled;
+    }
+
+    /// Ask the worldwide name index (docs geocoding/name-index.py) for a search that names no
+    /// town and finds nothing on the map, or not. Off by default.
+    pub fn set_name_index(&self, enabled: bool) {
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).enabled = enabled;
+    }
+
+    /// The cells to load and search for `query`, best first (at most `limit`): those the
+    /// worldwide name index names for what was typed ("zuni cafe", "1 infinite loop",
+    /// "94133"), the cells holding more of its keys first, then the nearer to the focus.
+    /// `home_country`: the person's ISO alpha-2 country, for a postcode. Empty while the index
+    /// is off, could not be read, was built from other files than this geocoder's manifest
+    /// names, or holds none of it. Reads at most a pack header (8 KB, kept) and a chunk (a few
+    /// KB) per key.
+    pub fn name_index_cells(&self, query: String, focus_lat: Option<f64>, focus_lng: Option<f64>, home_country: Option<String>, limit: u32) -> Vec<String> {
+        if !self.names.lock().unwrap_or_else(|e| e.into_inner()).enabled {
+            return Vec::new();
+        }
+        let rt = crate::location::get_shared_runtime();
+        let Some((tiles_version, cells)) = self.names_cells() else { return Vec::new() };
+        let Some(manifest) = self.names_manifest(rt) else { return Vec::new() };
+        let base = format!("{}/{}", self.base_url, manifest.path);
+        let fetch = |read: crate::name_index::Read| -> Result<Arc<Vec<u8>>, String> {
+            match read {
+                crate::name_index::Read::Header(pack) => self.names_header(rt, &manifest, &base, pack),
+                crate::name_index::Read::Chunk(pack, offset, length) => rt
+                    .block_on(crate::compact::fetch_range(&self.client, &format!("{base}{pack:02x}.bin"), offset, offset + u64::from(length) - 1))
+                    .map(Arc::new),
+            }
+        };
+        names_for(&query, focus_lat.zip(focus_lng), home_country.as_deref(), limit as usize, &manifest, &tiles_version, &cells, fetch)
+    }
+
+    /// A postcode searched for alone ("94133", "sw1a 2aa"), placed from the open cells `cells`
+    /// (the name index's, loaded): the middle of the addresses that carry it, in the town most
+    /// of them are in. The typed and the written postcode are compared without spaces, dashes
+    /// or capitals. None when no open cell holds it. The row's `text` and `name` are the
+    /// postcode as written and its `postcode` is empty, so that a client's locality line
+    /// ("San Francisco, CA") does not repeat it; its `result_type` is "postcode".
+    pub fn postcode_area(&self, postcode: String, cells: Vec<String>) -> Option<GeocodingResult> {
+        let typed: String = postcode.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_uppercase();
+        if typed.is_empty() {
+            return None;
+        }
+        let mut towns: HashMap<PostcodeTown, PostcodeRows> = HashMap::new();
+        let tiles = self.loaded_tiles.lock().unwrap_or_else(|e| e.into_inner());
+        for cell in &cells {
+            let Some((conn, _)) = tiles.get(cell) else { continue };
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT COALESCE(city, ''), COALESCE(state, ''), COALESCE(country, ''), COUNT(*), SUM(lat), SUM(lng), MIN(postcode) \
+                 FROM addresses WHERE replace(replace(upper(postcode), ' ', ''), '-', '') = ?1 GROUP BY 1, 2, 3",
+            ) else {
+                continue;
+            };
+            let rows = stmt.query_map([&typed], |r| {
+                Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?), r.get::<_, i64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?, r.get::<_, String>(6)?))
+            });
+            for (town, n, lat, lng, written) in rows.into_iter().flatten().flatten() {
+                let e = towns.entry(town).or_insert((0, 0.0, 0.0, written));
+                e.0 += n;
+                e.1 += lat;
+                e.2 += lng;
+            }
+        }
+        let ((city, state, country), (n, lat, lng, written)) = towns.into_iter().max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(b.0.cmp(&a.0)))?;
+        let some = |v: String| (!v.is_empty()).then_some(v);
+        Some(GeocodingResult {
+            text: written.clone(),
+            lat: lat / n as f64,
+            lng: lng / n as f64,
+            result_type: "postcode".to_string(),
+            confidence: 1.0,
+            name: Some(written),
+            city: some(city),
+            state: some(state),
+            postcode: None,
+            country: some(country),
+            address: None,
+        })
     }
 
     /// Fetch the tile manifest from CDN. Call this once at startup.
@@ -1848,8 +2908,9 @@ impl TileGeocoder {
                 url,
                 if validators.is_some() { " (revalidating the cached copy)" } else { "" }
             );
-            match rt.block_on(fetch_manifest_file(client, &url, validators)) {
-                Ok(ManifestFetch::NotModified { fresh_for_secs }) => {
+            match rt.block_on(fetch_if_changed(client, &url, validators)) {
+                Ok(Fetched::Missing) => tracing::warn!("{} unavailable: not found", fname),
+                Ok(Fetched::NotModified { fresh_for_secs }) => {
                     // A 304 only ever answers a request that carried this
                     // file's validators, so the cached copy is this file.
                     if let Some((meta, manifest)) = &cached {
@@ -1866,7 +2927,7 @@ impl TileGeocoder {
                         break;
                     }
                 }
-                Ok(ManifestFetch::Body { bytes, etag, last_modified, fresh_for_secs }) => {
+                Ok(Fetched::Body { bytes, etag, last_modified, fresh_for_secs }) => {
                     match serde_json::from_slice::<ManifestV3>(&bytes) {
                         Ok(manifest) => {
                             let meta = ManifestCacheMeta {
@@ -1908,6 +2969,17 @@ impl TileGeocoder {
 
         self.install_manifest(parsed);
         Ok(true)
+    }
+
+    /// The town lists' version in the manifest, empty without one: what
+    /// `CityIndex::follow_lists_version` takes.
+    pub fn cities_version(&self) -> String {
+        self.manifest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|m| m.cities_version.clone())
+            .unwrap_or_default()
     }
 
     /// Check if the manifest is loaded
@@ -2134,17 +3206,10 @@ impl TileGeocoder {
         self.forward_near(query, limit, None, None)
     }
 
-    /// Forward search that knows where the user is looking.
-    ///
-    /// The focus point is used to ORDER the per-tile SQL by distance.
-    /// Without it the tile query returns rowid order, so `limit` takes an
-    /// ARBITRARY slice of the matches and the caller's viewport clamp then
-    /// discards whatever of that slice is off-screen — "starbucks" from
-    /// Modesto can return a town in Minnesota because none of the fetched
-    /// rows were the 36 branches nearby.
-    ///
-    /// With an ordering, the nearest rows arrive first, so `limit` keeps
-    /// the nearest matches.
+    /// Forward search that knows where the user is looking: every loaded tile,
+    /// the nearest matches first when there is a focus point. What the words
+    /// match is `tile_search`'s: each in one of its written forms ("n" for North,
+    /// "st" for Street, "ss" for ß), a house number whole, a postcode as one.
     pub fn forward_near(
         &self,
         query: &str,
@@ -2152,316 +3217,22 @@ impl TileGeocoder {
         focus_lat: Option<f64>,
         focus_lng: Option<f64>,
     ) -> Vec<GeocodingResult> {
-        // Prewarm: pulls in any tile_*.sqlite under storage_path that isn't
-        // already loaded. Idempotent and free after the first call.
-        self.load_all_cached_tiles();
+        self.search_tiles(query, limit, focus_lat.zip(focus_lng), None)
+    }
 
-        // Per-search diagnostics for the "the city resolved but nothing was
-        // found in it" failure: how many tiles were actually searchable is the
-        // state nobody can reconstruct afterwards. The query text is
-        // deliberately NOT logged: it is user content. See the no-match log
-        // at the end of this function for why the level matters.
-        tracing::debug!(
-            addr_tiles = self.loaded_tiles.lock().map(|m| m.len()).unwrap_or(0),
-            poi_tiles = self.loaded_pois.lock().map(|m| m.len()).unwrap_or(0),
-            tokens = query.split_whitespace().count(),
-            "forward_near: searching"
-        );
-
-        // Tile precision (usually 4), used to map a POI back to its cell when
-        // attaching a street address below.
-        let precision = self
-            .manifest
-            .lock()
-            .ok()
-            .and_then(|m| m.as_ref().map(|mm| mm.precision))
-            .unwrap_or(4);
-
-        // Tokenize the way the web client does: split on whitespace+commas,
-        // lowercase, keep every non-empty token. Single-character tokens get
-        // matched with word-boundary patterns ('% X %' / 'X %' / '% X') so a
-        // stray "I" doesn't pull in every street containing the letter; they
-        // are kept rather than dropped so "854 I St" can specifically demand
-        // the "I" street as a separate token.
-        // Apostrophes are stripped (straight ' and curly ’) so "togos"
-        // matches indexed "Togo's"; the LIKE columns are REPLACE()'d to
-        // strip them on the stored side too.
-        let tokens: Vec<(String, bool)> = query
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .map(|t| {
-                t.trim()
-                    .to_lowercase()
-                    .replace(|c: char| c == '\'' || c == '\u{2019}', "")
-            })
-            .filter(|t| !t.is_empty())
-            .map(|t| {
-                let wb = t.chars().count() == 1;
-                (t, wb)
-            })
-            .collect();
-        if tokens.is_empty() {
-            return Vec::new();
-        }
-
-        // Build the column-specific LIKE clause + bind list. Each
-        // token contributes either 1 placeholder (regular `%token%`)
-        // or 3 placeholders (single-char word-boundary).
-        fn build_clause(column: &str, tokens: &[(String, bool)]) -> (String, Vec<String>) {
-            let mut where_parts = Vec::new();
-            let mut binds = Vec::new();
-            for (text, wb) in tokens {
-                if *wb {
-                    where_parts.push(format!(
-                        "({col} LIKE ? OR {col} LIKE ? OR {col} LIKE ?)",
-                        col = wb_col(column)
-                    ));
-                    binds.push(format!("% {} %", text));
-                    binds.push(format!("{} %", text));
-                    binds.push(format!("% {}", text));
-                } else {
-                    // OR-expand ordinals / street-type abbreviations so e.g.
-                    // "sixth" also matches indexed "6th" and "st" matches
-                    // "street". `token_equivalents` always includes the
-                    // original token first, so the expansion is purely
-                    // additive. Numeric-ordinal forms ("6th") use word-boundary
-                    // patterns so they don't match inside "16th"/"26th";
-                    // everything else stays a substring.
-                    let equivs = token_equivalents(text);
-                    let mut ors: Vec<String> = Vec::new();
-                    for e in &equivs {
-                        if needs_word_boundary(e) {
-                            ors.push(format!(
-                                "{col} LIKE ? OR {col} LIKE ? OR {col} LIKE ?",
-                                col = wb_col(column)
-                            ));
-                            binds.push(format!("% {} %", e));
-                            binds.push(format!("{} %", e));
-                            binds.push(format!("% {}", e));
-                        } else {
-                            ors.push(format!("{} LIKE ?", column));
-                            binds.push(format!("%{}%", e));
-                        }
-                    }
-                    where_parts.push(format!("({})", ors.join(" OR ")));
-                }
-            }
-            (where_parts.join(" AND "), binds)
-        }
-        // REPLACE() strips apostrophes from the stored value so an
-        // apostrophe-free query token ("togos") matches a name/street that
-        // contains one ("Togo's"). LIKE '%...%' is already a scan, so wrapping
-        // the column adds no index cost.
-        let (address_where, address_binds) =
-            build_clause("REPLACE(REPLACE(text, '''', ''), '’', '')", &tokens);
-        let (poi_where, poi_binds) =
-            build_clause("REPLACE(REPLACE(name, '''', ''), '’', '')", &tokens);
-
-        let mut results = Vec::new();
-        // Dedup key is the trimmed lowercased text plus coordinates rounded to
-        // ~11 m (see `row_dedup_key`). OpenAddresses + OSM POI extracts often
-        // carry the same place from several sources at slightly different
-        // coordinates, which is what this collapses; two same-named branches
-        // at different addresses stay two rows.
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let focus = match (focus_lat, focus_lng) {
-            (Some(la), Some(ln)) => Some((la, ln)),
-            _ => None,
-        };
-        // Bump LRU recency on every tile we're about to search, which keeps
-        // tiles the user is actively querying out of the eviction
-        // path. Done outside the inner lock to avoid contention.
-        let new_tick = self.next_lru_tick();
-        // Bind lists are identical for every tile: token patterns then LIMIT.
-        let mut addr_binds_full: Vec<String> = address_binds.clone();
-        addr_binds_full.push(limit.to_string());
-        let addr_bind_refs: Vec<&dyn rusqlite::ToSql> = addr_binds_full
-            .iter()
-            .map(|s| s as &dyn rusqlite::ToSql)
-            .collect();
-        let mut poi_binds_full: Vec<String> = poi_binds.clone();
-        poi_binds_full.push(limit.to_string());
-        let poi_bind_refs: Vec<&dyn rusqlite::ToSql> = poi_binds_full
-            .iter()
-            .map(|s| s as &dyn rusqlite::ToSql)
-            .collect();
-
-        // The enriched pois/ family takes precedence over a combined tile's own
-        // pois for the same cell. Snapshot which cells have an enriched tile so
-        // we skip their combined pois (the pois/ set is the deduped superset).
-        let mut pois = self.loaded_pois.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in pois.values_mut() {
-            entry.1 = new_tick;
-        }
-        let pois_keys: std::collections::HashSet<String> = pois.keys().cloned().collect();
-
-        let mut tiles = self.loaded_tiles.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in tiles.values_mut() {
-            entry.1 = new_tick;
-        }
-
-        for (tile_id, (conn, _)) in tiles.iter() {
-            // -------- addresses --------
-            // Try the wider schema first (with locality columns); fall back to
-            // text-only for older tiles. The locality columns are what
-            // populate the structured city/state/etc. fields, so a client can
-            // render two-line results.
-            let addr_sql_full = format!(
-                "SELECT text, lat, lng, city, state, postcode, country \
-                 FROM addresses WHERE {} LIMIT ?",
-                address_where
-            );
-            let addr_loaded = if let Ok(mut stmt) = conn.prepare(&addr_sql_full) {
-                if let Ok(rows) = stmt.query_map(&addr_bind_refs[..], |row| {
-                    let city: Option<String> = row.get::<_, Option<String>>(3).unwrap_or(None);
-                    let state: Option<String> = row.get::<_, Option<String>>(4).unwrap_or(None);
-                    let postcode: Option<String> = row.get::<_, Option<String>>(5).unwrap_or(None);
-                    let country: Option<String> = row.get::<_, Option<String>>(6).unwrap_or(None);
-                    Ok(GeocodingResult {
-                        text: row.get(0)?,
-                        lat: row.get(1)?,
-                        lng: row.get(2)?,
-                        result_type: "address".to_string(),
-                        confidence: 0.8,
-                        name: None,
-                        city: city.filter(|s| !s.is_empty()),
-                        state: state.filter(|s| !s.is_empty()),
-                        postcode: postcode.filter(|s| !s.is_empty()),
-                        country: country.filter(|s| !s.is_empty()),
-                        address: None,
-                    })
-                }) {
-                    for row in rows.flatten() {
-                        let key = row_dedup_key(&row);
-                        if seen.insert(key) {
-                            results.push(row);
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !addr_loaded {
-                // Old schema fallback: text-only. Locality fields stay
-                // None which the UI handles by hiding the secondary
-                // line for that row.
-                let addr_sql = format!(
-                    "SELECT text, lat, lng FROM addresses WHERE {} LIMIT ?",
-                    address_where
-                );
-                if let Ok(mut stmt) = conn.prepare(&addr_sql) {
-                    if let Ok(rows) = stmt.query_map(&addr_bind_refs[..], |row| {
-                        Ok(GeocodingResult {
-                            text: row.get(0)?,
-                            lat: row.get(1)?,
-                            lng: row.get(2)?,
-                            result_type: "address".to_string(),
-                            confidence: 0.8,
-                            name: None,
-                            city: None,
-                            state: None,
-                            postcode: None,
-                            country: None,
-                            address: None,
-                        })
-                    }) {
-                        for row in rows.flatten() {
-                            let key = row_dedup_key(&row);
-                            if seen.insert(key) {
-                                results.push(row);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // -------- pois (combined tile) --------
-            // Only when this cell has no enriched pois/ tile loaded: the
-            // pois/ family is the deduped superset, so querying both would
-            // double-count.
-            if !pois_keys.contains(tile_id) {
-                query_pois_table(conn, &poi_where, &poi_bind_refs, &mut results, &mut seen, focus);
-            }
-        }
-
-        // -------- pois (enriched pois/ family) --------
-        for (conn, _) in pois.values() {
-            query_pois_table(conn, &poi_where, &poi_bind_refs, &mut results, &mut seen, focus);
-        }
-
-        // A POI row that brought no street of its own gets one from the
-        // combined tile covering its cell, so the UI can show an address per
-        // POI and disambiguate same-named places. Falls back to precision+1
-        // for the dense cells that ship at higher precision.
-        for r in results.iter_mut() {
-            if r.result_type == "poi" && r.address.is_none() {
-                let conn = tiles.get(&encode_geohash(r.lat, r.lng, precision as usize)).or_else(|| {
-                    tiles.get(&encode_geohash(r.lat, r.lng, (precision + 1) as usize))
-                });
-                if let Some((c, _)) = conn {
-                    r.address = nearest_address_text(c, r.lat, r.lng);
-                }
-            }
-        }
-
-        // Typo fallback: only when the exact pass found nothing anywhere, so a
-        // real match is never displaced. Nothing else tolerates a typo,
-        // neither the tile queries nor the server path, so without this
-        // "starbcks" returns an empty list.
-        //
-        // (The sort below ranks POIs above addresses by confidence, so
-        // "Starbucks austin" surfaces the POI rather than a street whose name
-        // happens to contain "Starbucks".)
-        if results.is_empty() {
-            for (conn, _) in pois.values() {
-                fuzzy_pois_in_tile(conn, &query, limit, &mut results, &mut seen, focus);
-            }
-            if results.is_empty() {
-                for (conn, _) in tiles.values() {
-                    fuzzy_pois_in_tile(conn, &query, limit, &mut results, &mut seen, focus);
-                }
-            }
-        }
-        results.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
-        results.truncate(limit as usize);
-
-        // A search that found nothing is the interesting one, so it logs at INFO
-        // and a productive search does not. Two reasons the level matters rather
-        // than being a style choice:
-        //   * `tracing` here carries `release_max_level_info`, so `debug!` is
-        //     statically compiled out of the release builds both apps ship: a
-        //     debug-level diagnostic is invisible exactly where it is needed.
-        //   * forward_near runs per debounced keystroke; logging every call at
-        //     INFO would bury the failure it is meant to expose.
-        //
-        // What it captures is the state nobody can reconstruct afterwards: how
-        // many address vs POI tiles were searchable at that moment. "0 addr
-        // tiles" and "40 addr tiles, no match" are entirely different faults and
-        // look identical from the UI. The query text is deliberately absent: it
-        // is user content.
-        //
-        // Count through the guards we already hold; never re-lock here.
-        //
-        // `tiles` and `pois` above are `MutexGuard`s, and a guard lives until the
-        // end of this function, not until its last use. Calling
-        // `self.loaded_tiles.lock()` on this line therefore asks the same thread
-        // for a mutex it is already holding, and `std::sync::Mutex` is not
-        // reentrant: it blocks forever. Because the block is gated on
-        // `results.is_empty()`, that hangs every tile search that finds nothing:
-        // the call never returns, and this very log line never prints, so the
-        // instrumentation erases the failure it exists to expose. Pinned by
-        // `a_search_that_matches_nothing_returns_instead_of_deadlocking`.
-        if results.is_empty() {
-            tracing::info!(
-                addr_tiles = tiles.len(),
-                poi_tiles = pois.len(),
-                tokens = query.split_whitespace().count(),
-                "forward_near: no matches"
-            );
-        }
-        results
+    /// `forward_near` over the tiles of `cells` only (tile ids at any precision:
+    /// a tile is searched when its id and a cell's begin alike): what a town's
+    /// search needs, without the rest of what is loaded. A typo is looked for
+    /// when nothing in those cells matches, whatever matches elsewhere.
+    pub fn forward_near_in(
+        &self,
+        query: String,
+        limit: u32,
+        focus_lat: Option<f64>,
+        focus_lng: Option<f64>,
+        cells: Vec<String>,
+    ) -> Vec<GeocodingResult> {
+        self.search_tiles(&query, limit, focus_lat.zip(focus_lng), Some(&cells))
     }
 
     /// Open every disk-cached tile into memory so the very first forward
@@ -2490,15 +3261,7 @@ impl TileGeocoder {
         if tile_ids.is_empty() {
             return Ok(0);
         }
-        let rt = crate::location::get_shared_runtime();
-        let mut loaded = 0u32;
-        for tile_id in &tile_ids {
-            match self.ensure_tile_loaded(tile_id, rt) {
-                Ok(()) => loaded += 1,
-                Err(e) => tracing::warn!("Skipping neighbor tile: {}", e),
-            }
-        }
-        Ok(loaded)
+        Ok(self.load_tiles(&tile_ids, crate::location::get_shared_runtime(), None))
     }
 
     /// Download + load ONLY the single tile containing `(lat, lng)` — no
@@ -2522,6 +3285,29 @@ impl TileGeocoder {
         let rt = crate::location::get_shared_runtime();
         self.ensure_tile_loaded(&tile_id, rt)?;
         Ok(true)
+    }
+
+    /// `ensure_tile_for_coords_loaded`, downloading no part larger than
+    /// `max_bytes`: for a search on mobile data, which looks at the area on the
+    /// map only when that costs little. A compact cell (`set_compact_files`) is
+    /// far smaller than its file, so most fit. False, with nothing loaded, when
+    /// the address part does not fit; the places part is loaded when it fits.
+    pub fn ensure_tile_for_coords_loaded_within(&self, lat: f64, lng: f64, max_bytes: u32) -> Result<bool, MobileError> {
+        if !self.has_manifest() {
+            return Err(MobileError::StorageError("Tile manifest not loaded".to_string()));
+        }
+        let Some(tile_id) = self.find_tile_for_coords(lat, lng) else {
+            return Ok(false);
+        };
+        let rt = crate::location::get_shared_runtime();
+        match self.ensure_tile_within(&tile_id, rt, Some(u64::from(max_bytes))) {
+            Ok(()) => Ok(true),
+            Err(e) if is_over_cap(&e) => {
+                tracing::info!("Tile {} left: {}", tile_id, e);
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Download + load a single tile by its manifest tile ID. Public
@@ -2557,11 +3343,28 @@ impl TileGeocoder {
         }
     }
 
+    /// Download and load several tiles by manifest id, each with its POI tile, up
+    /// to four at a time: what a town's search needs at once (its index tiles, a
+    /// shard's tiles). Ids the manifest doesn't hold are soft misses, as in
+    /// `ensure_tile_loaded_by_id`, and an id given twice is loaded once. How many
+    /// are loaded after the call.
+    pub fn ensure_tiles_loaded_by_ids(&self, tile_ids: Vec<String>) -> Result<u32, MobileError> {
+        self.tiles_by_ids(tile_ids, None)
+    }
+
+    /// `ensure_tiles_loaded_by_ids`, downloading no part larger than `max_bytes`:
+    /// the cells the name index names, for a search on mobile data (as
+    /// `ensure_tile_for_coords_loaded_within` for the area on the map). How many
+    /// address tiles are loaded after the call.
+    pub fn ensure_tiles_loaded_by_ids_within(&self, tile_ids: Vec<String>, max_bytes: u32) -> Result<u32, MobileError> {
+        self.tiles_by_ids(tile_ids, Some(u64::from(max_bytes)))
+    }
+
     /// Per-city addr+POI shard lookup, the same shape the web client uses:
     /// fetches the shard (`<base_url>/addr/<geoname_id>.sqlite.zst`) on first
-    /// use, disk-caches it, then queries token-AND'd LIKE against
-    /// `addr_index(street_norm, tile_id)` and `poi_index(poi_norm,
-    /// tile_id)`. Returns the deduplicated tile IDs that contain the
+    /// use, disk-caches it, then asks it for the words
+    /// (`tile_search::shard_tiles`: `addr_index(street_norm, tile_id)` and
+    /// `poi_index(poi_norm, tile_id)`). Returns the deduplicated tile IDs that contain the
     /// term, or empty vec on:
     ///   - empty term
     ///   - shard missing on CDN (404 — small cities w/o OA coverage)
@@ -2577,22 +3380,12 @@ impl TileGeocoder {
             return Vec::new();
         }
 
-        // Tokenize the same way `forward_near` does so the query rules stay
-        // consistent across the address-search call sites, single-letter
-        // word-boundary handling included.
-        let tokens: Vec<(String, bool)> = term
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .map(|t| t.trim().to_lowercase())
-            .filter(|t| !t.is_empty())
-            .map(|t| {
-                let wb = t.chars().count() == 1;
-                (t, wb)
-            })
-            .collect();
-        if tokens.is_empty() {
+        // The search's own reading of the words (tile_search::shard_tiles: a
+        // street without its house number, accents no matter).
+        let words = crate::tile_search::words(&term);
+        if words.tokens.is_empty() {
             return Vec::new();
         }
-
         let path = match self.ensure_city_shard_on_disk(geoname_id) {
             Ok(Some(p)) => p,
             Ok(None) => return Vec::new(),
@@ -2602,82 +3395,30 @@ impl TileGeocoder {
             }
         };
 
-        // Open a transient connection: shards are tiny (KB to a few hundred
-        // KB) and the open is cheap. A long-lived connection cache wouldn't
-        // pay off because the same (geoname, term) tuple rarely repeats.
-        let conn = match Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        ) {
-            Ok(c) => c,
+        // A transient connection: the open is cheap, and the same (geoname,
+        // term) rarely repeats. Read only (ensure_city_shard_on_disk); a shard
+        // not folded yet is folded once (fold_kept_shard).
+        let open = || match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(c) => Some(c),
             Err(e) => {
                 tracing::warn!("city shard open failed: {}", e);
-                return Vec::new();
+                None
             }
         };
-
-        let mut tile_ids: Vec<String> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // (table, column) pairs: the schema diverges across the two
-        // index tables. Pre-v2 shards lacked `poi_index`; the prepare
-        // error there is swallowed and we keep whatever addr_index
-        // produced.
-        let queries: [(&str, &str); 2] = [
-            ("addr_index", "street_norm"),
-            ("poi_index", "poi_norm"),
-        ];
-        for (table, col) in queries {
-            // Build per-token LIKE clause. Single-letter tokens are
-            // expanded to a 3-way OR over the word-boundary patterns.
-            let mut where_parts: Vec<String> = Vec::new();
-            let mut binds: Vec<String> = Vec::new();
-            for (text, wb) in &tokens {
-                if *wb {
-                    where_parts.push(format!(
-                        "({col} LIKE ? OR {col} LIKE ? OR {col} LIKE ?)",
-                        col = wb_col(col)
-                    ));
-                    binds.push(format!("% {} %", text));
-                    binds.push(format!("{} %", text));
-                    binds.push(format!("% {}", text));
-                } else {
-                    where_parts.push(format!("{} LIKE ?", col));
-                    binds.push(format!("%{}%", text));
-                }
-            }
-            let where_clause = where_parts.join(" AND ");
-            let sql = format!(
-                "SELECT DISTINCT tile_id FROM {} WHERE {}",
-                table, where_clause
-            );
-            let mut stmt = match conn.prepare(&sql) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::debug!(
-                        "city shard {} prepare skipped (geoname={}): {}",
-                        table,
-                        geoname_id,
-                        e
-                    );
-                    continue;
-                }
+        let Some(mut conn) = open() else {
+            return Vec::new();
+        };
+        if !crate::tile_search::is_folded(&conn) {
+            drop(conn);
+            self.fold_kept_shard(geoname_id, &path);
+            let Some(again) = open() else {
+                return Vec::new();
             };
-            let bind_refs: Vec<&dyn rusqlite::ToSql> =
-                binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-            let rows = match stmt.query_map(&bind_refs[..], |row| row.get::<_, String>(0)) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!("city shard query failed (table={}): {}", table, e);
-                    continue;
-                }
-            };
-            for row in rows.flatten() {
-                if seen.insert(row.clone()) {
-                    tile_ids.push(row);
-                }
-            }
+            conn = again;
         }
-        let token_texts: Vec<&str> = tokens.iter().map(|(t, _)| t.as_str()).collect();
+
+        let tile_ids = crate::tile_search::shard_tiles(&conn, &words.tokens);
+        let token_texts: Vec<&str> = words.tokens.iter().map(|t| t.text.as_str()).collect();
         tracing::debug!(
             "city shard geoname={} term={:?} tokens={:?} → {} tile(s)",
             geoname_id,
@@ -2733,7 +3474,8 @@ impl TileGeocoder {
                         if (name.starts_with("tile_") || name.starts_with("poi_"))
                             && (name.ends_with(".sqlite")
                                 || name.ends_with(".meta")
-                                || name.ends_with(".size"))
+                                || name.ends_with(".size")
+                                || name.ends_with(".sqlite.part"))
                         {
                             let _ = std::fs::remove_file(&path);
                         }
@@ -2771,6 +3513,9 @@ mod tests {
             tiles: ids.iter().map(|s| s.to_string()).collect::<HashSet<_>>(),
             pois: HashSet::new(),
             pois_version: "p".into(),
+            tiles_version: "t".into(),
+            addr_version: "a".into(),
+            cities_version: "c".into(),
         };
 
         // A point whose ids at precision 3/4/5 we derive rather than hardcode,
@@ -2981,6 +3726,48 @@ mod tests {
         assert_ne!(row_dedup_key(&modesto), row_dedup_key(&turlock));
     }
 
+    /// OpenAddresses gathers one address from several sources, each with its
+    /// own point: Modesto's tile holds "1010 10th Street" three times, up to
+    /// 25 m apart (these three). One address in one town is one row.
+    #[test]
+    fn one_address_from_several_sources_is_one_row() {
+        let first = GeocodingResult {
+            text: "1010 10th Street".into(),
+            lat: 37.6411,
+            lng: -121.000273,
+            result_type: "address".into(),
+            confidence: 0.8,
+            name: None,
+            city: Some("Modesto".into()),
+            state: Some("CA".into()),
+            postcode: Some("95354".into()),
+            country: Some("USA".into()),
+            address: None,
+        };
+        let second = GeocodingResult { lat: 37.641183, lng: -121.000017, ..first.clone() };
+        let third = GeocodingResult { text: "1010 10th street ".into(), lat: 37.641114, lng: -121.000133, ..first.clone() };
+        assert_eq!(row_dedup_key(&first), row_dedup_key(&second));
+        assert_eq!(row_dedup_key(&first), row_dedup_key(&third));
+        // Another number, postcode, state or town is another address.
+        for other in [
+            GeocodingResult { text: "1012 10th Street".into(), ..first.clone() },
+            GeocodingResult { postcode: Some("95350".into()), ..first.clone() },
+            GeocodingResult { state: Some("OR".into()), ..first.clone() },
+            GeocodingResult { city: Some("Turlock".into()), ..first.clone() },
+        ] {
+            assert_ne!(row_dedup_key(&first), row_dedup_key(&other), "{other:?}");
+        }
+        // Naming only its postcode is naming where it is.
+        let postcode_only = GeocodingResult { city: None, state: None, ..first.clone() };
+        assert_eq!(row_dedup_key(&postcode_only), row_dedup_key(&GeocodingResult { lat: 37.641183, ..postcode_only.clone() }));
+        // An address that names nowhere keeps its point in its key.
+        let nowhere = GeocodingResult { city: Some(" ".into()), state: None, postcode: Some(String::new()), ..first.clone() };
+        assert_ne!(row_dedup_key(&nowhere), row_dedup_key(&GeocodingResult { lat: 37.6521, ..nowhere.clone() }));
+        // A place is still its point: two branches of a chain in one town stay two.
+        let branch = GeocodingResult { result_type: "poi".into(), ..first.clone() };
+        assert_ne!(row_dedup_key(&branch), row_dedup_key(&GeocodingResult { lat: 37.6521, ..branch.clone() }));
+    }
+
     #[test]
     fn join_street_composes_and_drops_the_bare_number() {
         assert_eq!(
@@ -3032,42 +3819,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn ordinal_word_expands_to_numeric_and_back() {
-        assert_eq!(token_equivalents("sixth"), vec!["sixth", "6th"]);
-        assert_eq!(token_equivalents("6th"), vec!["6th", "sixth"]);
-        assert_eq!(token_equivalents("first"), vec!["first", "1st"]);
-        assert_eq!(token_equivalents("twentieth"), vec!["twentieth", "20th"]);
-        assert_eq!(token_equivalents("hundredth"), vec!["hundredth", "100th"]);
-    }
 
-    #[test]
-    fn street_type_abbreviation_expands_both_ways() {
-        assert_eq!(token_equivalents("st"), vec!["st", "street"]);
-        assert_eq!(token_equivalents("street"), vec!["street", "st"]);
-        assert_eq!(token_equivalents("ave"), vec!["ave", "avenue"]);
-    }
 
-    #[test]
-    fn plain_token_has_no_equivalents() {
-        assert_eq!(token_equivalents("2122"), vec!["2122"]);
-        assert_eq!(token_equivalents("ceres"), vec!["ceres"]);
-    }
 
-    #[test]
-    fn needs_word_boundary_only_for_numeric_ordinals() {
-        assert!(needs_word_boundary("6th"));
-        assert!(needs_word_boundary("1st"));
-        assert!(needs_word_boundary("21st"));
-        assert!(needs_word_boundary("103rd"));
-        // spelled-out ordinals aren't substrings of bigger ordinals
-        assert!(!needs_word_boundary("sixth"));
-        // plain words / numbers / house numbers
-        assert!(!needs_word_boundary("street"));
-        assert!(!needs_word_boundary("2122"));
-        assert!(!needs_word_boundary("st"));
-        assert!(!needs_word_boundary("north")); // ends in "th" but no digits
-    }
 
     /// Build an in-memory cities tier holding `rows` of
     /// (geoname_id, name, country_code, population).
@@ -3288,15 +4042,192 @@ pub struct CityResult {
     /// the shard-fetch round-trip for cities that wouldn't have one
     /// anyway and go straight to the tile_ids fallback.
     pub has_shard: bool,
+    /// The town is called what was typed, in its own language, in English or in
+    /// one of the person's ("München" for Munich). `CityIndex::search_ranked`
+    /// sets it. The default is for constructors in app code only.
+    #[uniffi(default = false)]
+    pub called: bool,
+    /// Where the town stands in the order (`TownOrder::score`): its size against
+    /// its distance and the person's own country, less what its match costs. For
+    /// a town called what was typed, 1 is a town of as many people as it is
+    /// kilometres away at home, or ten times as many abroad. Set by
+    /// `CityIndex::search_ranked`, 0 elsewhere.
+    #[uniffi(default = 0.0)]
+    pub score: f64,
+    /// How its names match what was typed (`TownOrder::rank`): 0 it is called
+    /// that, 1 it is called the first words of it, 2 a name of it begins with it
+    /// or another of its names is it ("nyc"), 3 its own name holds the first word,
+    /// 4 anything else. Set by `CityIndex::search_ranked`.
+    #[uniffi(default = 4)]
+    pub match_rank: u32,
+    /// Where the town stands without what its match costs: its size against its
+    /// distance and the person's own country, `score` at rank 0. 1 is a town of as
+    /// many people as it is kilometres away at home, or ten times as many abroad.
+    /// Set by `CityIndex::search_ranked`, 0 elsewhere.
+    #[uniffi(default = 0.0)]
+    pub standing: f64,
+    /// The name of the region `admin1` stands for: "England" for ENG, "Leinster"
+    /// for L, "Bavaria" for 02. From the list's `regions` table; empty where the
+    /// list has none (lists made before 2026-11-26) or the region has no name.
+    /// Set by `CityIndex::search` and `CityIndex::search_ranked`.
+    #[uniffi(default = "")]
+    pub admin1_name: String,
+    /// What a well-known place is, as its list says ("transport,transport:public,
+    /// transport:station,transport:rail", "entertainment,recreation"): a station is
+    /// named after a place, and is not it. Set by `CityIndex::search_landmarks`;
+    /// empty for a town, and in a list without the column.
+    #[uniffi(default = "")]
+    pub category: String,
 }
+
+/// A town a search found, and where it stands.
+struct RankedTown {
+    score: f64,
+    city: CityResult,
+}
+
+impl RankedTown {
+    /// By score; the other two keep one order between identical searches.
+    fn before(&self, other: &Self) -> bool {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then(other.city.population.cmp(&self.city.population))
+            .then(self.city.geoname_id.cmp(&other.city.geoname_id))
+            .is_lt()
+    }
+}
+
+/// How long a city list is used before the CDN is asked for a newer one. The
+/// lists are rebuilt about once a month, and each names the tiles of its build.
+const CITY_LIST_RECHECK_MS: i64 = 7 * 86_400_000;
+/// Pause after asking, so that without a connection the question is put once an
+/// hour and not once a keystroke.
+const CITY_LIST_RETRY_MS: i64 = 3_600_000;
+/// Beside the town lists: the manifest's `cities_version` they were last asked
+/// about under (`follow_lists_version`).
+const CITY_LISTS_VERSION_FILE: &str = "lists-version";
+
+/// Beside each city list: where it came from, and when the CDN last confirmed
+/// it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct CityListMeta {
+    source: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    checked_at_ms: i64,
+}
+
+impl CityListMeta {
+    fn read(list: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(list.with_extension("meta")).ok()?).ok()
+    }
+
+    /// Without its sidecar a list is simply asked about again.
+    fn write(&self, list: &Path) {
+        let written = serde_json::to_vec(self)
+            .map_err(std::io::Error::other)
+            .and_then(|b| std::fs::write(list.with_extension("meta"), b));
+        if let Err(e) = written {
+            tracing::debug!("Failed to write a city list's meta sidecar: {}", e);
+        }
+    }
+
+    /// The sidecar of a list kept from a version that wrote none: it is as old
+    /// as its file.
+    fn of_file(list: &Path, source: String) -> Option<Self> {
+        let modified = std::fs::metadata(list).ok()?.modified().ok()?;
+        let since_epoch = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(Self {
+            source,
+            etag: None,
+            last_modified: None,
+            checked_at_ms: since_epoch.as_millis() as i64,
+        })
+    }
+
+    /// Whether to ask. A clock that stepped backwards reads as due: the cost is
+    /// one conditional request.
+    fn is_due(&self, now_ms: i64) -> bool {
+        !(0..CITY_LIST_RECHECK_MS).contains(&now_ms.saturating_sub(self.checked_at_ms))
+    }
+}
+
+/// Open a city list, if it is one.
+fn open_city_list(path: &Path) -> Result<Connection, MobileError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| MobileError::StorageError(e.to_string()))?;
+    conn.prepare("SELECT geoname_id FROM cities LIMIT 1")
+        .map_err(|e| MobileError::StorageError(e.to_string()))?;
+    Ok(conn)
+}
+
+/// Unpack a downloaded list beside the place it is for. An error if what
+/// arrived is not a city list.
+fn stage_city_list(
+    path: &Path,
+    extension: &str,
+    compressed: &[u8],
+) -> Result<std::path::PathBuf, MobileError> {
+    let data = zstd::decode_all(compressed)
+        .map_err(|e| MobileError::StorageError(format!("Decompression failed: {}", e)))?;
+    let staged = path.with_extension(extension);
+    std::fs::write(&staged, &data).map_err(|e| MobileError::StorageError(e.to_string()))?;
+    if let Err(e) = open_city_list(&staged) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    Ok(staged)
+}
+
+/// A list's first download. The sidecar goes last: an interrupted write leaves
+/// a list that is asked about again, never an old list taken for a new one.
+fn store_city_list(
+    path: &Path,
+    compressed: &[u8],
+    meta: &CityListMeta,
+) -> Result<Connection, MobileError> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| MobileError::StorageError(e.to_string()))?;
+    }
+    let staged = stage_city_list(path, "sqlite.tmp", compressed)?;
+    std::fs::rename(&staged, path).map_err(|e| MobileError::StorageError(e.to_string()))?;
+    meta.write(path);
+    open_city_list(path)
+}
+
+/// A newer copy of a list in use: the file, the slot and the sidecar. Dropped
+/// when the cache was cleared while it was on its way.
+fn replace_city_list(
+    path: &Path,
+    slot: &Mutex<Option<Connection>>,
+    compressed: &[u8],
+    meta: &CityListMeta,
+) -> Result<(), MobileError> {
+    let staged = stage_city_list(path, "sqlite.new", compressed)?;
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        let _ = std::fs::remove_file(&staged);
+        return Ok(());
+    }
+    std::fs::rename(&staged, path).map_err(|e| MobileError::StorageError(e.to_string()))?;
+    meta.write(path);
+    *slot = Some(open_city_list(path)?);
+    Ok(())
+}
+
+/// The slots of the two lists of well-known places, beside town tiers 1 to 3.
+const LANDMARKS_1: u8 = 11;
+const LANDMARKS_2: u8 = 12;
 
 /// Local city-name → coordinates index, used as a privacy-preserving "where
 /// is this address?" hint before pulling a street-level tile.
 ///
 /// Privacy guarantee: the actual address query never touches the network.
-/// The only network traffic is static, version-pinned file downloads from
-/// the geocoding CDN, indistinguishable across users. Once the tiers are
-/// cached, address search is fully offline.
+/// The only network traffic is static file downloads from the geocoding CDN,
+/// indistinguishable across users. Once the tiers are cached, address search
+/// works offline; about once a week a search also asks, in the background,
+/// whether the CDN has newer ones.
 #[derive(uniffi::Object)]
 pub struct CityIndex {
     storage_path: String,
@@ -3315,6 +4246,16 @@ pub struct CityIndex {
     country_tier: Arc<Mutex<Option<Connection>>>,
     /// Shared HTTP client: same connection pool across tier downloads.
     client: reqwest::Client,
+    /// Where a tier kept from a version without sidecars came from.
+    cdn_url: String,
+    /// The well-known places: lists in the town lists' layout,
+    /// popularity in the population column. Searched apart from the
+    /// towns, by `search_landmarks`.
+    landmarks1: Arc<Mutex<Option<Connection>>>,
+    landmarks2: Arc<Mutex<Option<Connection>>>,
+    /// When each list may next be asked about: the country list, the tiers, then
+    /// the two lists of well-known places.
+    recheck_at_ms: Mutex<[i64; 6]>,
 }
 
 // Private impl
@@ -3324,7 +4265,9 @@ impl CityIndex {
             1 => "cities-tier1.sqlite",
             2 => "cities-tier2.sqlite",
             3 => "cities-tier3.sqlite",
-            _ => unreachable!("tier must be 1, 2, or 3"),
+            LANDMARKS_1 => "landmarks-1.sqlite",
+            LANDMARKS_2 => "landmarks-2.sqlite",
+            _ => unreachable!("tier must be 1, 2, 3 or a list of well-known places"),
         }
     }
 
@@ -3347,6 +4290,8 @@ impl CityIndex {
             1 => &self.tier1,
             2 => &self.tier2,
             3 => &self.tier3,
+            LANDMARKS_1 => &self.landmarks1,
+            LANDMARKS_2 => &self.landmarks2,
             _ => return false,
         };
         if slot.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
@@ -3356,7 +4301,7 @@ impl CityIndex {
         if !path.exists() {
             return false;
         }
-        match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        match open_city_list(&path) {
             Ok(conn) => {
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn);
                 tracing::debug!("CityIndex tier {} loaded from disk", tier);
@@ -3377,40 +4322,20 @@ impl CityIndex {
         url: &str,
         rt: &tokio::runtime::Runtime,
     ) -> Result<(), MobileError> {
-        let storage_dir = Path::new(&self.storage_path);
-        if !storage_dir.exists() {
-            std::fs::create_dir_all(storage_dir)
-                .map_err(|e| MobileError::StorageError(e.to_string()))?;
-        }
-
         let client = &self.client;
         let mut last_err = None;
-        let bytes = rt.block_on(async {
+        let (bytes, etag, last_modified) = rt.block_on(async {
             for attempt in 1..=3 {
-                match client.get(url).send().await {
-                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                        Ok(b) => return Ok(b),
-                        Err(e) => {
-                            tracing::warn!(
-                                "CityIndex tier {} attempt {}/3: body read failed: {:?}",
-                                tier, attempt, e
-                            );
-                            last_err = Some(format!("{:?}", e));
-                        }
-                    },
-                    Ok(resp) => {
-                        let status = resp.status();
-                        tracing::warn!(
-                            "CityIndex tier {} attempt {}/3: HTTP {}",
-                            tier, attempt, status
-                        );
-                        last_err = Some(format!("HTTP {}", status));
+                match fetch_if_changed(client, url, None).await {
+                    Ok(Fetched::Body { bytes, etag, last_modified, .. }) => {
+                        return Ok((bytes, etag, last_modified));
+                    }
+                    Ok(_) => {
+                        tracing::warn!("CityIndex tier {} attempt {}/3: HTTP 404", tier, attempt);
+                        last_err = Some("HTTP 404 Not Found".to_string());
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "CityIndex tier {} attempt {}/3: request failed: {:?}",
-                            tier, attempt, e
-                        );
+                        tracing::warn!("CityIndex tier {} attempt {}/3: {:?}", tier, attempt, e);
                         last_err = Some(format!("{:?}", e));
                     }
                 }
@@ -3424,24 +4349,193 @@ impl CityIndex {
             ))
         })?;
 
-        let decompressed = zstd::decode_all(bytes.as_ref())
-            .map_err(|e| MobileError::StorageError(format!("Decompression failed: {}", e)))?;
-
-        let path = self.tier_path(tier);
-        // Write to a `.tmp` then rename so a partial failure doesn't leave a
-        // half-written file the next try_load_tier would happily open and
-        // then fail every query against.
-        let tmp = path.with_extension("sqlite.tmp");
-        std::fs::write(&tmp, &decompressed)
-            .map_err(|e| MobileError::StorageError(e.to_string()))?;
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| MobileError::StorageError(e.to_string()))?;
-        tracing::info!(
-            "CityIndex tier {} downloaded: {} bytes",
-            tier,
-            decompressed.len()
-        );
+        let meta = CityListMeta {
+            source: url.to_string(),
+            etag,
+            last_modified,
+            checked_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        store_city_list(&self.tier_path(tier), &bytes, &meta)?;
+        tracing::info!("CityIndex tier {} downloaded: {} bytes", tier, bytes.len());
         Ok(())
+    }
+
+    /// Ask the CDN, in the background, for newer copies of the lists in use:
+    /// one conditional request per list per [`CITY_LIST_RECHECK_MS`]. Called by
+    /// `search`, because the apps call `ensure_tier*` only for a list they do
+    /// not have. Without this a list is kept for good once it is on the device.
+    fn recheck_lists(&self) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let lists = [
+            (&self.country_tier, self.country_tier_path()),
+            (&self.tier1, self.tier_path(1)),
+            (&self.tier2, self.tier_path(2)),
+            (&self.tier3, self.tier_path(3)),
+            (&self.landmarks1, self.tier_path(LANDMARKS_1)),
+            (&self.landmarks2, self.tier_path(LANDMARKS_2)),
+        ];
+        for (i, (slot, path)) in lists.into_iter().enumerate() {
+            if slot.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                continue;
+            }
+            let mut recheck_at_ms = self.recheck_at_ms.lock().unwrap_or_else(|e| e.into_inner());
+            if now_ms < recheck_at_ms[i] {
+                continue;
+            }
+            recheck_at_ms[i] = now_ms + CITY_LIST_RETRY_MS;
+            let meta = CityListMeta::read(&path).or_else(|| {
+                // `ensure_country_tier` writes the country list's, whose name
+                // does not say which country it is.
+                let tier = i as u8;
+                (1..=3).contains(&tier)
+                    .then(|| format!("{}/cities/{}.zst", self.cdn_url, Self::tier_filename(tier)))
+                    .and_then(|source| CityListMeta::of_file(&path, source))
+            });
+            let Some(meta) = meta else { continue };
+            if !meta.is_due(now_ms) {
+                recheck_at_ms[i] = meta.checked_at_ms + CITY_LIST_RECHECK_MS;
+                continue;
+            }
+            drop(recheck_at_ms);
+
+            let client = self.client.clone();
+            let slot = Arc::clone(slot);
+            crate::location::get_shared_runtime().spawn(async move {
+                let validators = (meta.etag.is_some() || meta.last_modified.is_some())
+                    .then_some((meta.etag.as_deref(), meta.last_modified.as_deref()));
+                match fetch_if_changed(&client, &meta.source, validators).await {
+                    Ok(Fetched::NotModified { .. }) => {
+                        CityListMeta { checked_at_ms: now_ms, ..meta }.write(&path);
+                    }
+                    Ok(Fetched::Body { bytes, etag, last_modified, .. }) => {
+                        let meta = CityListMeta { etag, last_modified, checked_at_ms: now_ms, ..meta };
+                        let replaced = tokio::task::spawn_blocking(move || {
+                            replace_city_list(&path, &slot, &bytes, &meta)
+                        })
+                        .await;
+                        match replaced {
+                            Ok(Ok(())) => tracing::info!("City list {} replaced", i),
+                            Ok(Err(e)) => tracing::warn!("City list {} not replaced: {}", i, e),
+                            Err(e) => tracing::warn!("City list {} not replaced: {}", i, e),
+                        }
+                    }
+                    Ok(Fetched::Missing) => tracing::debug!("City list {} is not published", i),
+                    Err(e) => tracing::debug!("City list {} not checked: {}", i, e),
+                }
+            });
+        }
+    }
+
+    /// The lists, a person's own country first: where a town is in two, its row
+    /// there is the one kept.
+    fn lists(&self) -> [&Mutex<Option<Connection>>; 4] {
+        [&self.country_tier, &self.tier1, &self.tier2, &self.tier3]
+    }
+
+    /// Each town's region by name, from the first list that names it. Every list
+    /// takes the names from the one GeoNames file, so any that has a region says
+    /// the same of it.
+    fn name_regions(&self, towns: &mut [CityResult]) {
+        for list in self.lists() {
+            if towns.iter().all(|t| !t.admin1_name.is_empty() || t.admin1.is_empty()) {
+                return;
+            }
+            let list = list.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(conn) = list.as_ref() else { continue };
+            // An older list has no regions table.
+            let Ok(mut stmt) = conn.prepare_cached("SELECT name FROM regions WHERE country_code = ?1 AND admin1 = ?2") else {
+                continue;
+            };
+            for town in towns.iter_mut().filter(|t| t.admin1_name.is_empty() && !t.admin1.is_empty()) {
+                if let Ok(name) = stmt.query_row(rusqlite::params![town.country_code, town.admin1], |r| r.get::<_, String>(0)) {
+                    town.admin1_name = name;
+                }
+            }
+        }
+    }
+
+    /// The best `limit` towns of all loaded lists, best first.
+    fn landmark_lists(&self) -> [&Mutex<Option<Connection>>; 2] {
+        [&self.landmarks1, &self.landmarks2]
+    }
+
+    fn ranked(&self, typed: &str, typing: bool, order: &TownOrder, limit: usize) -> Vec<RankedTown> {
+        self.ranked_in(&self.lists(), typed, typing, order, limit)
+    }
+
+    /// The best `limit` towns of `lists`, best first.
+    fn ranked_in(&self, lists: &[&Mutex<Option<Connection>>], typed: &str, typing: bool, order: &TownOrder, limit: usize) -> Vec<RankedTown> {
+        let mut best: Vec<RankedTown> = Vec::new();
+        for list in lists {
+            let list = list.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(conn) = list.as_ref() else { continue };
+            for town in Self::search_tier_ranked(conn, typed, typing, order, limit) {
+                if best.iter().any(|b| b.city.geoname_id == town.city.geoname_id) {
+                    continue;
+                }
+                let at = best.partition_point(|b| b.before(&town));
+                best.insert(at, town);
+                // Not cut to `limit` yet: a town cut here would be put back by
+                // its row in the next list.
+            }
+        }
+        best.truncate(limit);
+        best
+    }
+
+    /// The towns `query` names before its first comma, when no row holds all of
+    /// its words and one of them is bigger than any that the part after the comma
+    /// names; see `search`.
+    fn qualified(&self, query: &str, options: &CitySearchOptions, limit: usize) -> Vec<RankedTown> {
+        let Some((place, qualifier)) = query.split_once(',') else {
+            return Vec::new();
+        };
+        let Some(order) = TownOrder::new(place, options) else {
+            return Vec::new();
+        };
+        let biggest = |words: &str| {
+            let of = |list: &Mutex<Option<Connection>>| {
+                let list = list.lock().unwrap_or_else(|e| e.into_inner());
+                list.as_ref().and_then(|conn| Self::search_tier(conn, words, 1).first().map(|town| town.population))
+            };
+            self.lists().into_iter().filter_map(of).max()
+        };
+        if biggest(place) <= biggest(qualifier).or(Some(0)) {
+            return Vec::new();
+        }
+        let mut found = self.ranked(place, false, &order, limit);
+        // It is what comes before the comma that the town is called.
+        for town in &mut found {
+            town.city.called = false;
+            town.city.match_rank = town.city.match_rank.max(1);
+        }
+        found
+    }
+
+    /// Towns whose name is nearly `query`. Only ever asked when nothing is found.
+    fn misspelled(&self, query: &str, order: &TownOrder, limit: usize) -> Vec<RankedTown> {
+        self.misspelled_in(&self.lists(), query, order, limit)
+    }
+
+    fn misspelled_in(&self, lists: &[&Mutex<Option<Connection>>], query: &str, order: &TownOrder, limit: usize) -> Vec<RankedTown> {
+        // More than are asked for: they come by size, and are put in order here.
+        let page = (limit * 5).max(25) as u32;
+        let mut best: Vec<RankedTown> = Vec::new();
+        for list in lists {
+            let list = list.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(conn) = list.as_ref() else { continue };
+            for city in Self::search_tier_fuzzy(conn, query, page) {
+                if best.iter().any(|b| b.city.geoname_id == city.geoname_id) {
+                    continue;
+                }
+                let score = order.score(REST, &city.country_code, city.population, city.lat, city.lng);
+                let town = RankedTown { score, city };
+                let at = best.partition_point(|b| b.before(&town));
+                best.insert(at, town);
+            }
+        }
+        best.truncate(limit);
+        best
     }
 
     fn ensure_tier(&self, tier: u8, url: &str) -> Result<(), MobileError> {
@@ -3459,22 +4553,17 @@ impl CityIndex {
         Ok(())
     }
 
-    /// Zero-result fallback: scan a tier's names for close spellings.
+    /// Zero-result fallback: scan a tier's names for close spellings
+    /// (`Misspelling`).
     ///
     /// Only ever called when the FTS query returned nothing, so it cannot
     /// displace a real match: it turns "no results" into "probably this".
-    /// A tier is tens of thousands of rows (52,440 across all of them), so a
-    /// bounded OSA pass over the names is milliseconds and needs no index.
-    ///
-    /// Compared against `ascii_name` as well as `name`, because the query has
-    /// already been folded to ASCII by the caller and "Zurich" must reach
-    /// "Zürich".
+    /// Compared against `ascii_name` as well as `name`: "Muenchenstien" is nearly
+    /// the one of Münchenstein.
     fn search_tier_fuzzy(conn: &Connection, query: &str, limit: u32) -> Vec<CityResult> {
-        let q = query.trim().to_lowercase();
-        let budget = typo_budget(q.chars().count());
-        if budget == 0 {
+        let Some(typed) = Misspelling::new(query) else {
             return Vec::new();
-        }
+        };
         let mut stmt = match conn.prepare("SELECT geoname_id, name, ascii_name FROM cities") {
             Ok(s) => s,
             Err(e) => {
@@ -3499,10 +4588,7 @@ impl CityIndex {
         let mut hits: Vec<(usize, i64)> = Vec::new();
         for row in rows.flatten() {
             let (id, name, ascii) = row;
-            let d = osa_distance_within(&q, &name.to_lowercase(), budget)
-                .into_iter()
-                .chain(osa_distance_within(&q, &ascii.to_lowercase(), budget))
-                .min();
+            let d = typed.slips(&name).into_iter().chain((ascii != name).then(|| typed.slips(&ascii)).flatten()).min();
             if let Some(d) = d {
                 hits.push((d, id));
             }
@@ -3549,12 +4635,117 @@ impl CityIndex {
                     tile_ids_csv.split(',').map(str::to_string).collect()
                 },
                 has_shard: has_shard_int != 0,
+                called: false,
+                score: 0.0,
+                match_rank: u32::from(REST),
+                standing: 0.0,
+                admin1_name: String::new(),
+                category: String::new(),
             })
         });
         match out {
             Ok(it) => it.filter_map(Result::ok).collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// The best `limit` towns of one list that `typed` finds, best first.
+    fn search_tier_ranked(
+        conn: &Connection,
+        typed: &str,
+        typing: bool,
+        order: &TownOrder,
+        limit: usize,
+    ) -> Vec<RankedTown> {
+        let Some(match_expr) = match_expression(typed, typing) else {
+            return Vec::new();
+        };
+        // An older list has no names by language.
+        let tagged = conn
+            .prepare("SELECT own_names, lang_names FROM cities LIMIT 0")
+            .is_ok();
+        let names = if tagged { "c.own_names, c.lang_names" } else { "'', ''" };
+        let mut stmt = match conn.prepare(&format!(
+            "SELECT c.geoname_id, c.name, c.ascii_name, c.country_code, c.admin1, c.population, \
+                    c.lat, c.lng, c.tile_id, COALESCE(c.tile_ids, ''), COALESCE(c.has_shard, 0), \
+                    c.alt_names, {names} \
+             FROM cities_fts f JOIN cities c ON c.geoname_id = f.rowid \
+             WHERE cities_fts MATCH ?1"
+        )) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("CityIndex ranked search prepare failed: {}", e);
+                return Vec::new();
+            }
+        };
+        let mut rows = match stmt.query(rusqlite::params![match_expr]) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("CityIndex ranked search failed: {}", e);
+                return Vec::new();
+            }
+        };
+        let mut best: Vec<RankedTown> = Vec::new();
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!("CityIndex ranked search stopped: {}", e);
+                    break;
+                }
+            };
+            let text = |i: usize| row.get_ref(i).ok().and_then(|v| v.as_str().ok()).unwrap_or("");
+            let town = Town {
+                name: text(1),
+                ascii_name: text(2),
+                alt_names: text(11),
+                own_names: text(12),
+                lang_names: text(13),
+                country_code: text(3),
+                lat: row.get(6).unwrap_or(0.0),
+                lng: row.get(7).unwrap_or(0.0),
+                population: row.get(5).unwrap_or(0),
+            };
+            let rank = order.rank(&town);
+            let ranked = RankedTown {
+                score: order.score(rank, town.country_code, town.population, town.lat, town.lng),
+                city: CityResult {
+                    geoname_id: row.get(0).unwrap_or(0),
+                    name: String::new(),
+                    ascii_name: String::new(),
+                    country_code: String::new(),
+                    admin1: String::new(),
+                    population: town.population,
+                    lat: town.lat,
+                    lng: town.lng,
+                    tile_id: String::new(),
+                    tile_ids: Vec::new(),
+                    has_shard: row.get::<_, i64>(10).unwrap_or(0) != 0,
+                    called: rank == 0,
+                    score: 0.0,
+                    match_rank: u32::from(rank),
+                    standing: 0.0,
+                    admin1_name: String::new(),
+                    category: String::new(),
+                },
+            };
+            // Thousands of rows hold "san"; a page of them is kept.
+            let at = best.partition_point(|b| b.before(&ranked));
+            if at >= limit {
+                continue;
+            }
+            let mut ranked = ranked;
+            ranked.city.name = town.name.to_string();
+            ranked.city.ascii_name = town.ascii_name.to_string();
+            ranked.city.country_code = town.country_code.to_string();
+            ranked.city.admin1 = text(4).to_string();
+            ranked.city.tile_id = text(8).to_string();
+            ranked.city.tile_ids = text(9).split(',').filter(|id| !id.is_empty()).map(str::to_string).collect();
+            best.insert(at, ranked);
+            best.truncate(limit);
+        }
+        best
     }
 
     /// Run a city query against a single tier connection. The FTS5 table is
@@ -3606,6 +4797,12 @@ impl CityIndex {
                     tile_ids_csv.split(',').map(str::to_string).collect()
                 },
                 has_shard: has_shard_int != 0,
+                called: false,
+                score: 0.0,
+                match_rank: u32::from(REST),
+                standing: 0.0,
+                admin1_name: String::new(),
+                category: String::new(),
             })
         });
 
@@ -3631,11 +4828,15 @@ impl CityIndex {
             tier2: Arc::new(Mutex::new(None)),
             tier3: Arc::new(Mutex::new(None)),
             country_tier: Arc::new(Mutex::new(None)),
-            client: reqwest::Client::builder()
+            client: crate::tls::http_client_builder()
                 .timeout(std::time::Duration::from_secs(60))
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .build()
                 .unwrap_or_default(),
+            cdn_url: CDN_URL.to_string(),
+            landmarks1: Arc::new(Mutex::new(None)),
+            landmarks2: Arc::new(Mutex::new(None)),
+            recheck_at_ms: Mutex::new([0; 6]),
         };
         // Warm every slot from disk if its file is already cached. Free.
         me.try_load_tier(1);
@@ -3697,10 +4898,18 @@ impl CityIndex {
         }
         tracing::info!("ensure_country_tier: not loaded, resolving");
         let path = self.country_tier_path();
-        if path.exists() {
-            // Already on disk from a prior session.
-            match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        // On disk from a prior session. The file's name does not say which
+        // country it is; its sidecar does, and one without a sidecar is taken
+        // to be this country's until the next recheck.
+        let meta = CityListMeta::read(&path);
+        if path.exists() && meta.as_ref().is_none_or(|m| m.source == url) {
+            match open_city_list(&path) {
                 Ok(conn) => {
+                    if meta.is_none() {
+                        if let Some(meta) = CityListMeta::of_file(&path, url) {
+                            meta.write(&path);
+                        }
+                    }
                     *self.country_tier.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn);
                     return Ok(true);
                 }
@@ -3712,43 +4921,24 @@ impl CityIndex {
             }
         }
 
-        let storage_dir = Path::new(&self.storage_path);
-        if !storage_dir.exists() {
-            std::fs::create_dir_all(storage_dir)
-                .map_err(|e| MobileError::StorageError(e.to_string()))?;
-        }
         let rt = crate::location::get_shared_runtime();
-        let client = &self.client;
-        let resp_or_404: Option<Vec<u8>> = rt.block_on(async {
-            match client.get(&url).send().await {
-                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
-                    Ok::<Option<Vec<u8>>, MobileError>(None)
+        let (bytes, etag, last_modified) =
+            match rt.block_on(fetch_if_changed(&self.client, &url, None))? {
+                Fetched::Body { bytes, etag, last_modified, .. } => (bytes, etag, last_modified),
+                _ => {
+                    tracing::debug!("country tier 404 at {}, soft miss", url);
+                    return Ok(false);
                 }
-                Ok(r) if r.status().is_success() => r
-                    .bytes()
-                    .await
-                    .map(|b| Some(b.to_vec()))
-                    .map_err(|e| MobileError::NetworkError(format!("{:?}", e))),
-                Ok(r) => Err(MobileError::NetworkError(format!("HTTP {}", r.status()))),
-                Err(e) => Err(MobileError::NetworkError(format!("{:?}", e))),
-            }
-        })?;
-        let Some(bytes) = resp_or_404 else {
-            tracing::debug!("country tier 404 at {}, soft miss", url);
-            return Ok(false);
+            };
+        let meta = CityListMeta {
+            source: url,
+            etag,
+            last_modified,
+            checked_at_ms: chrono::Utc::now().timestamp_millis(),
         };
-        let decompressed = zstd::decode_all(bytes.as_slice())
-            .map_err(|e| MobileError::StorageError(format!("Decompression failed: {}", e)))?;
-        std::fs::write(&path, &decompressed)
-            .map_err(|e| MobileError::StorageError(e.to_string()))?;
-        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| MobileError::StorageError(e.to_string()))?;
+        let conn = store_city_list(&path, &bytes, &meta)?;
         *self.country_tier.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn);
-        tracing::debug!(
-            "country tier loaded ({} bytes decompressed) from {}",
-            decompressed.len(),
-            url
-        );
+        tracing::debug!("country tier loaded ({} bytes) from {}", bytes.len(), meta.source);
         Ok(true)
     }
 
@@ -3853,7 +5043,161 @@ impl CityIndex {
         combined.sort_by(|a, b| b.population.cmp(&a.population));
         combined.truncate(limit as usize);
         tracing::info!(rows = combined.len(), "CityIndex::search done");
+        self.name_regions(&mut combined);
+        self.recheck_lists();
         combined
+    }
+
+    /// The town lists the manifest names (`TileGeocoder::cities_version`). When
+    /// it is not the version the lists here were last checked under, each one
+    /// is asked about again at its next search instead of up to a week later
+    /// (`CITY_LIST_RECHECK_MS`). On 2026-11-29 a test phone still searched with
+    /// lists from before the 11-27 publish (no region names), and took "roma"
+    /// for Roma, TX, which the lists of 11-27 put after Rome. The web fetches
+    /// its lists again on the same field. The lists of well-known places are
+    /// not in it.
+    pub fn follow_lists_version(&self, version: String) {
+        if version.is_empty() {
+            return;
+        }
+        let path = Path::new(&self.storage_path).join(CITY_LISTS_VERSION_FILE);
+        if std::fs::read_to_string(&path).is_ok_and(|v| v == version) {
+            return;
+        }
+        let lists = [self.country_tier_path(), self.tier_path(1), self.tier_path(2), self.tier_path(3)];
+        let mut recheck_at_ms = self.recheck_at_ms.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, list) in lists.iter().enumerate() {
+            let tier = i as u8;
+            let meta = CityListMeta::read(list).or_else(|| {
+                (1..=3)
+                    .contains(&tier)
+                    .then(|| format!("{}/cities/{}.zst", self.cdn_url, Self::tier_filename(tier)))
+                    .and_then(|source| CityListMeta::of_file(list, source))
+            });
+            if let Some(mut meta) = meta {
+                meta.checked_at_ms = 0;
+                meta.write(list);
+            }
+            recheck_at_ms[i] = 0;
+        }
+        drop(recheck_at_ms);
+        if let Err(e) = std::fs::write(&path, &version) {
+            tracing::debug!("Failed to note the town lists' version: {}", e);
+        }
+    }
+
+    /// The towns a search finds, best first: how well a name of the town matches
+    /// against its size, its distance and the person's own country
+    /// (town_search.rs).
+    ///
+    /// The rows are in the order to show. `search` gives them by size alone, for
+    /// a caller that orders them itself.
+    /// Ensure a list of well-known places is on disk and open, downloading it from
+    /// `url` if not: `tier` 1 holds those of popularity 15,000 and up, 2 those of
+    /// 10,000 to 14,999 (compact-v1/landmarks/landmarks-<tier>.sqlite.zst). Kept and
+    /// rechecked like the town lists.
+    pub fn ensure_landmarks(&self, tier: u8, url: String) -> Result<(), MobileError> {
+        match tier {
+            1 => self.ensure_tier(LANDMARKS_1, &url),
+            2 => self.ensure_tier(LANDMARKS_2, &url),
+            _ => Err(MobileError::InvalidInput(format!("no list of well-known places {tier}"))),
+        }
+    }
+
+    /// Open a list of well-known places (1 or 2) that is already on disk, never
+    /// downloading it: true when it is open. On a metered network the apps open
+    /// a list fetched on an unmetered one this way, where `ensure_landmarks` would
+    /// download a missing one.
+    pub fn open_landmarks(&self, tier: u8) -> bool {
+        match tier {
+            1 => self.try_load_tier(LANDMARKS_1),
+            2 => self.try_load_tier(LANDMARKS_2),
+            _ => false,
+        }
+    }
+
+    /// Whether a list of well-known places (1 or 2) is open.
+    pub fn is_landmarks_loaded(&self, tier: u8) -> bool {
+        match tier {
+            1 => self.landmarks1.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            2 => self.landmarks2.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The well-known places a search finds ("eiffel tower", "tour eiffel"), best
+    /// first, by the town search's rule with each place's popularity for a town's
+    /// population; with `options.nearly`, those nearly called it when none is. Only
+    /// the lists of well-known places are searched, never the towns. A result's
+    /// `admin1_name` is where it is: its locality, else its region ("Paris"); its
+    /// `tile_id` the area file it stands in.
+    pub fn search_landmarks(&self, query: String, limit: u32, options: CitySearchOptions) -> Vec<CityResult> {
+        let limit = limit as usize;
+        let lists = self.landmark_lists();
+        let Some(order) = TownOrder::new(&query, &options) else { return Vec::new() };
+        let mut found = self.ranked_in(&lists, &query, options.typing, &order, limit);
+        if found.is_empty() && options.nearly {
+            found = self.misspelled_in(&lists, &query, &order, limit);
+        }
+        let mut places: Vec<CityResult> = found
+            .into_iter()
+            .map(|town| {
+                let city = town.city;
+                let standing = order.score(0, &city.country_code, city.population, city.lat, city.lng);
+                CityResult { score: town.score, standing, ..city }
+            })
+            .collect();
+        for list in lists {
+            let list = list.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(conn) = list.as_ref() else { continue };
+            if let Ok(mut stmt) = conn.prepare_cached("SELECT locality, region FROM cities WHERE geoname_id = ?1") {
+                for place in places.iter_mut().filter(|p| p.admin1_name.is_empty()) {
+                    if let Ok((locality, region)) = stmt.query_row([place.geoname_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                        place.admin1_name = if locality.is_empty() { region } else { locality };
+                    }
+                }
+            }
+            // Apart, so that a list without the column still says where a place is.
+            if let Ok(mut stmt) = conn.prepare_cached("SELECT category FROM cities WHERE geoname_id = ?1") {
+                for place in places.iter_mut().filter(|p| p.category.is_empty()) {
+                    if let Ok(category) = stmt.query_row([place.geoname_id], |r| r.get::<_, Option<String>>(0)) {
+                        place.category = category.unwrap_or_default();
+                    }
+                }
+            };
+        }
+        self.recheck_lists();
+        places
+    }
+
+    pub fn search_ranked(&self, query: String, limit: u32, options: CitySearchOptions) -> Vec<CityResult> {
+        let limit = limit as usize;
+        let mut found = Vec::new();
+        let order = TownOrder::new(&query, &options);
+        if let Some(order) = &order {
+            found = self.ranked(&query, options.typing, order, limit);
+            if found.is_empty() {
+                found = self.qualified(&query, &options, limit);
+            }
+            // Not while a list still to be fetched may have a town called it.
+            if found.is_empty() && options.nearly {
+                found = self.misspelled(&query, order, limit);
+            }
+        }
+        tracing::info!(rows = found.len(), "CityIndex::search_ranked done");
+        let mut towns: Vec<CityResult> = found
+            .into_iter()
+            .map(|town| {
+                let city = town.city;
+                let standing = order
+                    .as_ref()
+                    .map_or(0.0, |order| order.score(0, &city.country_code, city.population, city.lat, city.lng));
+                CityResult { score: town.score, standing, ..city }
+            })
+            .collect();
+        self.name_regions(&mut towns);
+        self.recheck_lists();
+        towns
     }
 
     /// Drop every tier file from disk and from memory — the three global tiers
@@ -3875,6 +5219,9 @@ impl CityIndex {
             if path.exists() {
                 std::fs::remove_file(&path)
                     .map_err(|e| MobileError::StorageError(e.to_string()))?;
+            }
+            for beside in ["meta", "sqlite.tmp", "sqlite.new"] {
+                let _ = std::fs::remove_file(path.with_extension(beside));
             }
         }
         Ok(())
@@ -3898,17 +5245,10 @@ mod hyphen_boundary_tests {
              INSERT INTO poi_index VALUES ('9q9y','burger king');",
         )
         .unwrap();
-        let col = wb_col("poi_norm");
-        let sql = format!(
-            "SELECT count(*) FROM poi_index \
-             WHERE poi_norm LIKE ?1 \
-               AND ({c} LIKE ?2 OR {c} LIKE ?3 OR {c} LIKE ?4) \
-               AND poi_norm LIKE ?5",
-            c = col
-        );
-        let n: i64 = conn
-            .query_row(&sql, rusqlite::params!["%in%", "% n %", "n %", "% n", "%out%"], |r| r.get(0))
-            .unwrap();
+        let words = crate::tile_search::words("in n out");
+        let (cond, binds) = crate::tile_search::like_condition(&crate::tile_search::like_column("poi_norm"), &words.tokens, &[], false);
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b as &dyn rusqlite::ToSql).collect();
+        let n: i64 = conn.query_row(&format!("SELECT count(*) FROM poi_index WHERE {cond}"), &refs[..], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "in-n-out burger must match the tokens in / n / out");
     }
 
@@ -3922,14 +5262,10 @@ mod hyphen_boundary_tests {
              INSERT INTO poi_index VALUES ('x','antinuclear centre');",
         )
         .unwrap();
-        let col = wb_col("poi_norm");
-        let sql = format!(
-            "SELECT count(*) FROM poi_index WHERE ({c} LIKE ?1 OR {c} LIKE ?2 OR {c} LIKE ?3)",
-            c = col
-        );
-        let n: i64 = conn
-            .query_row(&sql, rusqlite::params!["% n %", "n %", "% n"], |r| r.get(0))
-            .unwrap();
+        let words = crate::tile_search::words("n");
+        let (cond, binds) = crate::tile_search::like_condition(&crate::tile_search::like_column("poi_norm"), &words.tokens, &[], false);
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b as &dyn rusqlite::ToSql).collect();
+        let n: i64 = conn.query_row(&format!("SELECT count(*) FROM poi_index WHERE {cond}"), &refs[..], |r| r.get(0)).unwrap();
         assert_eq!(n, 0, "'n' must not match inside 'antinuclear'");
     }
 }
@@ -4124,6 +5460,38 @@ mod fuzzy_poi_tests {
                    results.iter().map(|r| r.name.clone()).collect::<Vec<_>>());
         assert_eq!(results[0].name.as_deref(), Some("Starbucks"));
     }
+
+    /// A number typed is never nearly another: "1311 union street" offered the
+    /// place called 1901 Union Street. A word around the number may still be
+    /// misspelt, and the space before it left out.
+    #[test]
+    fn a_number_typed_is_never_nearly_another() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pois (id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT,
+               city TEXT, state TEXT, country TEXT, lat REAL NOT NULL, lng REAL NOT NULL,
+               source TEXT, housenumber TEXT, street TEXT);
+             INSERT INTO pois(name,city,state,country,lat,lng,source) VALUES
+               ('1901 Union Street','San Francisco','CA','USA',37.7981,-122.4307,'overture'),
+               ('Pier 39','San Francisco','CA','USA',37.8087,-122.4098,'overture'),
+               ('Studio 54','New York','NY','USA',40.7637,-73.9832,'overture'),
+               ('7-Eleven','Modesto','CA','USA',37.64,-121.0,'overture');",
+        )
+        .unwrap();
+        let fuzzy = |q: &str| -> Vec<String> {
+            let mut results = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            fuzzy_pois_in_tile(&conn, q, 8, &mut results, &mut seen, None);
+            results.into_iter().filter_map(|r| r.name).collect()
+        };
+        assert!(fuzzy("1311 union street").is_empty(), "another house");
+        assert!(fuzzy("pier 93").is_empty());
+        assert!(fuzzy("studio 45").is_empty());
+        assert_eq!(fuzzy("1901 unoin street"), ["1901 Union Street"]);
+        assert_eq!(fuzzy("peir 39"), ["Pier 39"]);
+        assert_eq!(fuzzy("pier39"), ["Pier 39"]);
+        assert_eq!(fuzzy("7 elevn"), ["7-Eleven"]);
+    }
 }
 
 #[cfg(test)]
@@ -4274,6 +5642,329 @@ mod city_short_token_tests {
         assert_eq!(city_match_expr("in-n").as_deref(), Some("\"in\" AND \"n\""));
         assert_eq!(city_match_expr("  ,.- ").as_deref(), None);
         assert_eq!(city_match_expr("Zu\u{0308}rich").as_deref(), Some("\"zu\u{0308}rich\"*"));
+    }
+}
+
+#[cfg(test)]
+mod city_ranked_search_tests {
+    use super::*;
+    use crate::town_search::shared_cases;
+
+    /// A list as the build makes it, or as an older build made it.
+    fn list(rows: &[serde_json::Value], tagged: bool) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        let names = if tagged { "own_names TEXT NOT NULL DEFAULT '', lang_names TEXT NOT NULL DEFAULT ''," } else { "" };
+        conn.execute_batch(&format!(
+            "CREATE TABLE cities (
+                 geoname_id INTEGER PRIMARY KEY, name TEXT NOT NULL, ascii_name TEXT NOT NULL,
+                 alt_names TEXT NOT NULL DEFAULT '', country_code TEXT NOT NULL,
+                 admin1 TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL,
+                 population INTEGER NOT NULL, {names} tile_id TEXT NOT NULL,
+                 tile_ids TEXT NOT NULL DEFAULT '', has_shard INTEGER NOT NULL DEFAULT 0);
+             CREATE VIRTUAL TABLE cities_fts USING fts5(
+                 name, ascii_name, alt_names, admin1, country_code,
+                 content='cities', content_rowid='geoname_id',
+                 tokenize='unicode61 remove_diacritics 2');"
+        ))
+        .unwrap();
+        for row in rows {
+            let t = |i: usize| row[i].as_str().unwrap();
+            conn.execute(
+                "INSERT INTO cities (geoname_id, name, ascii_name, alt_names, country_code, admin1, lat, lng, population, tile_id, tile_ids, has_shard)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'u281', 'u281,u283', 1)",
+                rusqlite::params![row[0].as_i64(), t(1), t(2), t(3), t(6), t(7), row[8].as_f64(), row[9].as_f64(), row[10].as_i64()],
+            )
+            .unwrap();
+            if tagged {
+                conn.execute("UPDATE cities SET own_names = ?2, lang_names = ?3 WHERE geoname_id = ?1",
+                             rusqlite::params![row[0].as_i64(), t(4), t(5)]).unwrap();
+            }
+        }
+        conn.execute_batch("INSERT INTO cities_fts(cities_fts) VALUES('rebuild');").unwrap();
+        conn
+    }
+
+    fn towns() -> Vec<serde_json::Value> {
+        shared_cases()["towns"].as_array().unwrap().clone()
+    }
+
+    fn index(country: Option<Connection>, tier1: Option<Connection>) -> CityIndex {
+        let idx = CityIndex::new("/tmp/pingolin-test-cityindex".to_string());
+        *idx.country_tier.lock().unwrap() = country;
+        *idx.tier1.lock().unwrap() = tier1;
+        idx
+    }
+
+    fn from(home: &str, at: Option<(f64, f64)>, languages: &[&str]) -> CitySearchOptions {
+        CitySearchOptions {
+            focus_lat: at.map(|p| p.0),
+            focus_lng: at.map(|p| p.1),
+            home_country: Some(home.to_string()),
+            languages: languages.iter().map(|l| l.to_string()).collect(),
+            typing: true,
+            nearly: true,
+        }
+    }
+
+    fn names(rows: &[CityResult]) -> Vec<String> {
+        rows.iter().map(|c| format!("{}, {}", c.name, c.country_code)).collect()
+    }
+
+    const BERLIN: Option<(f64, f64)> = Some((52.52, 13.41));
+    const NEW_YORK: Option<(f64, f64)> = Some((40.7128, -74.006));
+
+    /// Found, in order, and called so: the answers of the shared town-search rule.
+    #[test]
+    fn searches_answer_as_the_shared_ones() {
+        let cases = shared_cases();
+        let idx = index(None, Some(list(&towns(), true)));
+        let searches = cases["searches"].as_array().unwrap();
+        assert!(searches.len() > 80);
+        for case in searches {
+            let options = CitySearchOptions {
+                focus_lat: case["at"][0].as_f64(),
+                focus_lng: case["at"][1].as_f64(),
+                home_country: case["home"].as_str().map(str::to_string),
+                languages: case["languages"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect(),
+                typing: case["typing"].as_bool().unwrap(),
+                nearly: true,
+            };
+            let typed = case["typed"].as_str().unwrap();
+            let found: Vec<(bool, i64)> =
+                idx.search_ranked(typed.to_string(), 6, options).iter().map(|c| (c.called, c.geoname_id)).collect();
+            let wanted: Vec<(bool, i64)> = case["found"].as_array().unwrap().iter()
+                .map(|f| (f[0].as_i64() == Some(0), f[1].as_i64().unwrap())).collect();
+            assert_eq!(found, wanted, "{typed:?} from {}", case["home"]);
+        }
+    }
+
+    /// Why they are in that order, which the rows do not say.
+    #[test]
+    fn ranks_are_the_shared_ones() {
+        let cases = shared_cases();
+        let towns: std::collections::HashMap<i64, serde_json::Value> =
+            towns().into_iter().map(|t| (t[0].as_i64().unwrap(), t)).collect();
+        let mut seen = [0; 5];
+        for case in cases["searches"].as_array().unwrap() {
+            // Nothing is called what was typed, something nearly: all at rank 4, whatever their names hold.
+            if case["nearly"].as_bool() == Some(true) {
+                assert!(case["found"].as_array().unwrap().iter().all(|f| f[0].as_i64() == Some(4)), "{}", case["typed"]);
+                continue;
+            }
+            let languages = case["languages"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+            let options = CitySearchOptions { focus_lat: None, focus_lng: None, home_country: None, languages, typing: true, nearly: true };
+            for found in case["found"].as_array().unwrap() {
+                let town = &towns[&found[1].as_i64().unwrap()];
+                let t = |i: usize| town[i].as_str().unwrap();
+                let rank = TownOrder::new(case["typed"].as_str().unwrap(), &options).unwrap().rank(&Town {
+                    name: t(1), ascii_name: t(2), alt_names: t(3), own_names: t(4), lang_names: t(5),
+                    country_code: t(6), lat: 0.0, lng: 0.0, population: 0,
+                });
+                assert_eq!(Some(rank as i64), found[0].as_i64(), "{} for {}", t(1), case["typed"]);
+                seen[rank as usize] += 1;
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 3), "each rank is among them: {seen:?}");
+        assert!(cases["searches"].as_array().unwrap().iter().filter(|c| c["nearly"].as_bool() == Some(true)).count() >= 8);
+    }
+
+    /// A misspelling of another town waits for the lists still to be fetched: one
+    /// of them may have the town called what was typed (Ferlach is in tier 2, and
+    /// Fellbach in tier 1 is nearly called it).
+    #[test]
+    fn a_misspelling_waits_for_the_lists_still_to_come() {
+        let idx = index(None, Some(list(&towns(), true)));
+        let cases = shared_cases();
+        let nearly: Vec<&serde_json::Value> =
+            cases["searches"].as_array().unwrap().iter().filter(|c| c["nearly"].as_bool() == Some(true)).collect();
+        assert!(nearly.len() >= 8);
+        for case in nearly {
+            let typed = case["typed"].as_str().unwrap();
+            let mut options = from(case["home"].as_str().unwrap_or(""), None, &[]);
+            options.typing = case["typing"].as_bool().unwrap();
+            assert!(!idx.search_ranked(typed.into(), 6, options.clone()).is_empty(), "{typed:?}");
+            options.nearly = false;
+            assert!(idx.search_ranked(typed.into(), 6, options).is_empty(), "{typed:?}");
+        }
+        // A town called it is found either way.
+        let mut options = from("DE", BERLIN, &["de"]);
+        options.nearly = false;
+        assert_eq!(idx.search_ranked("hamburg".into(), 1, options)[0].geoname_id, 2911298);
+    }
+
+    /// A region by its name where the list names it: Munich is in Bavaria, not in
+    /// "02". A list made before the names says none, and a later list is asked.
+    #[test]
+    fn a_region_is_named_where_a_list_names_it() {
+        let named = |rows: &[(&str, &str, &str)]| {
+            let conn = list(&towns(), true);
+            conn.execute_batch(
+                "CREATE TABLE regions (country_code TEXT NOT NULL, admin1 TEXT NOT NULL, name TEXT NOT NULL,
+                 PRIMARY KEY (country_code, admin1)) WITHOUT ROWID;",
+            )
+            .unwrap();
+            for (cc, code, name) in rows {
+                conn.execute("INSERT INTO regions VALUES (?1, ?2, ?3)", rusqlite::params![cc, code, name]).unwrap();
+            }
+            conn
+        };
+        let munich = |idx: &CityIndex| idx.search_ranked("münchen".into(), 1, from("DE", BERLIN, &["de"]))[0].admin1_name.clone();
+        assert_eq!(munich(&index(None, Some(named(&[("DE", "02", "Bavaria"), ("DE", "16", "Berlin")])))), "Bavaria");
+        assert_eq!(munich(&index(None, Some(list(&towns(), true)))), "", "a list without regions");
+        assert_eq!(munich(&index(None, Some(named(&[("AT", "02", "Carinthia")])))), "", "a region of the same code elsewhere");
+        assert_eq!(munich(&index(Some(list(&towns(), true)), Some(named(&[("DE", "02", "Bavaria")])))), "Bavaria", "from the next list");
+        // The search by size names them too.
+        let idx = index(None, Some(named(&[("DE", "02", "Bavaria")])));
+        assert_eq!(idx.search("munich".into(), 1)[0].admin1_name, "Bavaria");
+        // And a misspelling.
+        let mut options = from("DE", BERLIN, &["de"]);
+        options.typing = false;
+        let found = idx.search_ranked("munihc".into(), 6, options);
+        assert!(found.iter().any(|t| t.geoname_id == 2867714 && t.admin1_name == "Bavaria"), "{:?}", names(&found));
+    }
+
+    /// What the list says of a town is in its row.
+    #[test]
+    fn a_row_is_whole() {
+        let idx = index(None, Some(list(&towns(), true)));
+        let munich = &idx.search_ranked("münchen".into(), 1, from("DE", BERLIN, &["de"]))[0];
+        assert_eq!((munich.geoname_id, munich.name.as_str(), munich.ascii_name.as_str()), (2867714, "Munich", "Munich"));
+        assert_eq!((munich.country_code.as_str(), munich.admin1.as_str(), munich.tile_id.as_str()), ("DE", "02", "u281"));
+        assert_eq!(munich.tile_ids, ["u281", "u283"]);
+        assert!(munich.has_shard && munich.called && munich.population > 1_000_000);
+    }
+
+    /// Each town says where it stands, the score it was put in its place by:
+    /// Munich from Berlin, at home, is its size against its distance, and 1.
+    #[test]
+    fn a_town_says_its_score() {
+        let idx = index(None, Some(list(&towns(), true)));
+        let found = idx.search_ranked("münchen".into(), 6, from("DE", BERLIN, &["de"]));
+        let munich = &found[0];
+        let km = crate::town_search::kilometres(52.52, 13.41, munich.lat, munich.lng);
+        let want = (munich.population as f64 + 1.0).log10() - (1.0 + km).log10() + 1.0;
+        assert!(munich.called && (munich.score - want).abs() < 1e-9, "{} against {want}", munich.score);
+        assert!(found.len() > 1 && found.windows(2).all(|w| w[0].score >= w[1].score), "in the order of their scores");
+        // Abroad, without the 1.
+        let far = &idx.search_ranked("münchen".into(), 1, from("US", NEW_YORK, &["de"]))[0];
+        let km = crate::town_search::kilometres(40.7128, -74.006, far.lat, far.lng);
+        assert!((far.score - ((far.population as f64 + 1.0).log10() - (1.0 + km).log10())).abs() < 1e-9);
+        // How each matched, and where each stands without what its match costs.
+        assert_eq!(munich.match_rank, 0);
+        assert!((munich.standing - munich.score).abs() < 1e-9, "a town called it pays nothing");
+        let others: Vec<_> = found.iter().filter(|town| town.match_rank > 0).collect();
+        assert!(!others.is_empty(), "{found:?}");
+        for town in others {
+            let km = crate::town_search::kilometres(52.52, 13.41, town.lat, town.lng);
+            let standing = (town.population as f64 + 1.0).log10() - (1.0 + km).log10() + if town.country_code == "DE" { 1.0 } else { 0.0 };
+            assert!((town.standing - standing).abs() < 1e-9, "{} {} against {standing}", town.name, town.standing);
+            assert!(town.standing > town.score, "{} pays for its match", town.name);
+            assert!(!town.called && town.match_rank <= 4);
+        }
+    }
+
+    #[test]
+    fn the_page_is_as_long_as_asked() {
+        let idx = index(None, Some(list(&towns(), true)));
+        let five = idx.search_ranked("san".into(), 5, from("US", NEW_YORK, &[]));
+        assert_eq!(five.len(), 5);
+        let twelve = idx.search_ranked("san".into(), 12, from("US", NEW_YORK, &[]));
+        assert_eq!(names(&twelve)[..5], names(&five)[..], "a longer page begins with the shorter");
+        assert!(idx.search_ranked("san".into(), 0, from("US", NEW_YORK, &[])).is_empty());
+        assert!(idx.search_ranked(" ".into(), 5, from("US", NEW_YORK, &[])).is_empty());
+    }
+
+    /// A phone keeps a list until the next weekly check; one without names by
+    /// language orders by the town's own name and finds by all.
+    #[test]
+    fn a_list_from_before_the_names_by_language_still_answers() {
+        let idx = index(None, Some(list(&towns(), false)));
+        let found = idx.search_ranked("münchen".into(), 6, from("US", NEW_YORK, &["en"]));
+        assert_eq!(names(&found)[0], "Munich, DE", "as another name of Munich");
+        assert!(!found[0].called);
+        let found = idx.search_ranked("łódź".into(), 6, from("PL", Some((52.23, 21.01)), &["pl"]));
+        assert_eq!(names(&found)[0], "Łódź, PL");
+        assert!(found[0].called, "by its own name");
+    }
+
+    #[test]
+    fn a_town_in_two_lists_is_one_row_and_lists_compete() {
+        let all = towns();
+        let us: Vec<_> = all.iter().filter(|t| t[6] == "US").cloned().collect();
+        let idx = index(Some(list(&us, true)), Some(list(&all, true)));
+        let found = idx.search_ranked("london".into(), 6, from("US", NEW_YORK, &["en"]));
+        assert_eq!(names(&found)[0], "London, GB", "the world's own list is heard though the country has Londons");
+        assert!(names(&found).contains(&"London, US".to_string()));
+        let mut ids: Vec<i64> = found.iter().map(|c| c.geoname_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), found.len(), "no town twice");
+        let alone = index(None, Some(list(&all, true)));
+        for typed in ["san", "paris", "springfield", "new y", "hickman ca", "canton"] {
+            let both = idx.search_ranked(typed.into(), 6, from("US", NEW_YORK, &["en"]));
+            let one = alone.search_ranked(typed.into(), 6, from("US", NEW_YORK, &["en"]));
+            assert_eq!(names(&both), names(&one), "{typed}: the same rows in two lists change nothing");
+        }
+    }
+
+    /// As `search`: a word no row holds must not empty the list.
+    #[test]
+    fn a_qualifier_no_row_holds_falls_back_to_the_place() {
+        let idx = index(None, Some(list(&towns(), true)));
+        let found = idx.search_ranked("Paris, France".into(), 6, from("US", NEW_YORK, &["en"]));
+        assert_eq!(names(&found)[0], "Paris, FR");
+        assert!(found.iter().all(|c| !c.called), "none is called \"Paris, France\"");
+        assert!(found.iter().all(|c| c.match_rank >= 1 && c.standing > 0.0), "nor ranked as if it were");
+        assert!(idx.search_ranked("Hickman, London".into(), 6, from("US", NEW_YORK, &["en"])).is_empty(),
+                "London is bigger than any Hickman: a place in London, not a town");
+        let found = idx.search_ranked("Paris, TX".into(), 6, from("FR", Some((48.85, 2.35)), &["fr"]));
+        assert_eq!(names(&found), ["Paris, US"], "and one it holds narrows");
+    }
+
+    #[test]
+    fn a_misspelled_town_is_found_when_nothing_else_is() {
+        let idx = index(None, Some(list(&towns(), true)));
+        let found = idx.search_ranked("modseto".into(), 6, from("US", NEW_YORK, &["en"]));
+        assert_eq!(names(&found)[0], "Modesto, US");
+        assert!(!found[0].called);
+        assert_eq!(found[0].match_rank, 4, "nearly a name is no match of one");
+        assert!(idx.search_ranked("zzzzzz".into(), 6, from("US", NEW_YORK, &["en"])).is_empty());
+        let found = idx.search_ranked("winstonsalem".into(), 6, from("US", NEW_YORK, &["en"]));
+        assert_eq!(names(&found), ["Winston-Salem, US"], "its hyphen left out");
+    }
+
+    /// The street is no town that looks like it: "main st" found Mainit.
+    #[test]
+    fn a_street_is_not_a_misspelt_town() {
+        let row = |id: i64, name: &str, cc: &str, population: i64| {
+            serde_json::json!([id, name, name, "", "", "", cc, "", 10.0, 120.0, population])
+        };
+        let towns = [
+            row(1700000, "Mainit", "PH", 5_500),
+            row(1700001, "North Bay", "CA", 52_000),
+            row(1700002, "San Francisco", "US", 873_965),
+            serde_json::json!([1700003, "Тула", "Tula", "", "", "", "RU", "76", 54.2, 37.6, 501_169]),
+        ];
+        let idx = index(None, Some(list(&towns, true)));
+        for street in ["main st", "main ct", "north way", "Main St."] {
+            assert!(idx.search_ranked(street.into(), 6, from("US", NEW_YORK, &["en"])).is_empty(), "{street}");
+            assert!(idx.search(street.into(), 6).is_empty(), "{street}, the search the released apps call");
+        }
+        // Nearly its ASCII name, and nothing like its own.
+        assert_eq!(names(&idx.search_ranked("tuula".into(), 6, from("RU", None, &["ru"]))), ["Тула, RU"]);
+        for town in ["san fransisco", "sanfrancisco", "san franciscp"] {
+            assert_eq!(names(&idx.search_ranked(town.into(), 6, from("US", NEW_YORK, &["en"]))), ["San Francisco, US"], "{town}");
+            assert_eq!(names(&idx.search(town.into(), 6)), ["San Francisco, US"], "{town}");
+        }
+    }
+
+    /// Rows that only hold a nickname or an old name follow every town of the name.
+    #[test]
+    fn a_nickname_is_not_the_name() {
+        let idx = index(None, Some(list(&towns(), true)));
+        let found = idx.search_ranked("garden city".into(), 12, from("SG", Some((1.3, 103.8)), &["en"]));
+        assert!(found.iter().filter(|c| c.name == "Garden City").all(|c| c.called));
+        assert!(found.iter().all(|c| c.called == (c.name == "Garden City")));
     }
 }
 
@@ -4470,6 +6161,50 @@ mod tile_residency_tests {
             .unwrap();
     }
 
+    /// "1010 10th st, modesto" showed one address three times: Modesto's tile
+    /// holds it from three sources, up to 25 m apart. Searched, it is one row,
+    /// and the same street line in another town is still its own.
+    #[test]
+    fn an_address_held_three_times_is_found_once() {
+        let dir = std::env::temp_dir().join(format!("pgn_one_address_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempGuard(dir);
+        let path = dir.path().join("tile_9q9y.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE addresses (id INTEGER PRIMARY KEY, text TEXT, house_number TEXT,
+                street TEXT, city TEXT, state TEXT, postcode TEXT, country TEXT,
+                lat REAL, lng REAL, source TEXT, confidence REAL);
+             CREATE TABLE pois (id INTEGER PRIMARY KEY, name TEXT, lat REAL, lng REAL,
+                city TEXT, state TEXT, country TEXT);
+             CREATE VIRTUAL TABLE addresses_fts USING fts5(text, content='addresses',
+                content_rowid='id');",
+        )
+        .unwrap();
+        for (city, postcode, lat, lng) in [
+            ("Modesto", "95354", 37.6411, -121.000273),
+            ("Modesto", "95354", 37.641183, -121.000017),
+            ("Modesto", "95354", 37.641114, -121.000133),
+            ("Turlock", "95380", 37.4947, -120.8466),
+        ] {
+            conn.execute(
+                "INSERT INTO addresses (text, house_number, street, city, state, postcode, lat, lng, confidence)
+                 VALUES ('1010 10th Street', '1010', '10th Street', ?1, 'CA', ?2, ?3, ?4, 1.0)",
+                rusqlite::params![city, postcode, lat, lng],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("INSERT INTO addresses_fts(addresses_fts) VALUES('rebuild');").unwrap();
+        drop(conn);
+
+        let g = TileGeocoder::new(dir.path().to_string_lossy().to_string());
+        g.load_tile_from_disk("9q9y", path.to_str().unwrap()).unwrap();
+        let rows = g.forward_near("1010 10th street", 10, Some(37.6391), Some(-120.9969));
+        let towns: Vec<_> = rows.iter().map(|r| r.city.clone().unwrap_or_default()).collect();
+        assert_eq!(towns, ["Modesto", "Turlock"], "{rows:?}");
+    }
+
     /// The case this pins: the smart-fallback resolves a city, downloads that
     /// city's tile, and then searches. `forward_near` opens with
     /// `load_all_cached_tiles()`, which walks every tile on disk and inserts each
@@ -4513,6 +6248,115 @@ mod tile_residency_tests {
             !rows.is_empty(),
             "an address on disk, in the tile the caller loaded, must be findable"
         );
+    }
+
+    /// A geocoder over `dir` whose manifest lists `ids`, each tile's copy on disk current.
+    fn current_tiles(dir: &std::path::Path, ids: &[String]) -> TileGeocoder {
+        for id in ids {
+            std::fs::write(dir.join(format!("tile_{id}.meta")), "t").unwrap();
+        }
+        let g = TileGeocoder::new(dir.to_string_lossy().to_string());
+        *g.manifest.lock().unwrap() = Some(TileManifest {
+            version: "4".into(),
+            updated_at: "t".into(),
+            precision: 4,
+            tiles: ids.iter().cloned().collect(),
+            pois: std::collections::HashSet::new(),
+            pois_version: "p".into(),
+            tiles_version: "t".into(),
+            addr_version: "a".into(),
+            cities_version: "c".into(),
+        });
+        g
+    }
+
+    /// With the 30 open tiles full and San Francisco's 9q8zn among the oldest, asking
+    /// for the town's tiles [9q8zj, 9q8zn] must not open 9q8zj and close 9q8zn, the
+    /// one asked for again, before the search: "311 union street san francisco" would
+    /// find nothing. A tile asked for becomes the most recently used, so another goes.
+    #[test]
+    fn a_tile_asked_for_again_stays_open_for_the_search() {
+        let dir = std::env::temp_dir().join(format!("pgn_asked_again_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempGuard(dir);
+        write_tile(dir.path(), "9q8zn", "Union Street", 37.8007, -122.4040);
+        write_tile(dir.path(), "9q8zj", "Lombard Street", 37.8000, -122.4300);
+        let fillers: Vec<String> = (0..TileGeocoder::MAX_LOADED_TILES - 1).map(|i| format!("zz{i:03}")).collect();
+        for f in &fillers {
+            write_tile(dir.path(), f, "Nowhere Road", 10.0, 10.0);
+        }
+        let mut ids: Vec<String> = vec!["9q8zn".into(), "9q8zj".into()];
+        ids.extend(fillers.iter().cloned());
+        let g = current_tiles(dir.path(), &ids);
+        g.ensure_tiles_loaded_by_ids(vec!["9q8zn".into()]).unwrap();
+        for f in &fillers {
+            g.ensure_tiles_loaded_by_ids(vec![f.clone()]).unwrap();
+        }
+        assert_eq!(g.loaded_tiles.lock().unwrap().len(), TileGeocoder::MAX_LOADED_TILES, "the open tiles are full");
+
+        g.ensure_tiles_loaded_by_ids(vec!["9q8zj".into(), "9q8zn".into()]).unwrap();
+        let open = g.loaded_tiles.lock().unwrap();
+        assert!(open.contains_key("9q8zn"), "the town's tile asked for again was closed");
+        assert!(open.contains_key("9q8zj"));
+        assert_eq!(open.len(), TileGeocoder::MAX_LOADED_TILES, "an older one went instead");
+        drop(open);
+        let rows = g.forward_near_in("267 union street".into(), 5, Some(37.7749), Some(-122.4194), vec!["9q8zj".into(), "9q8zn".into()]);
+        assert_eq!(rows.first().map(|r| r.text.as_str()), Some("267 Union Street"));
+    }
+
+    /// A tile asked for alone, when it is open already, is the most recently used too: the next
+    /// tile opened closes another.
+    #[test]
+    fn a_tile_asked_for_alone_is_the_most_recently_used() {
+        let dir = std::env::temp_dir().join(format!("pgn_asked_alone_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempGuard(dir);
+        let ids: Vec<String> = (0..=TileGeocoder::MAX_LOADED_TILES).map(|i| format!("t{i:02}")).collect();
+        for id in &ids {
+            write_tile(dir.path(), id, "Nowhere Road", 10.0, 10.0);
+        }
+        let g = current_tiles(dir.path(), &ids);
+        for id in &ids[..TileGeocoder::MAX_LOADED_TILES] {
+            g.ensure_tile_loaded_by_id(id.clone()).unwrap();
+        }
+        // t00 is the oldest; asked for again it is the newest, so opening the last one closes t01.
+        g.ensure_tile_loaded_by_id("t00".into()).unwrap();
+        g.ensure_tile_loaded_by_id(ids[TileGeocoder::MAX_LOADED_TILES].clone()).unwrap();
+        let open = g.loaded_tiles.lock().unwrap();
+        assert!(open.contains_key("t00"), "the tile asked for again was closed");
+        assert!(!open.contains_key("t01"));
+    }
+
+    /// The place tiles alike: one asked for again is the most recently used.
+    #[test]
+    fn a_place_tile_asked_for_again_is_the_most_recently_used() {
+        let dir = std::env::temp_dir().join(format!("pgn_place_again_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempGuard(dir);
+        let ids: Vec<String> = (0..=TileGeocoder::MAX_LOADED_TILES).map(|i| format!("p{i:02}")).collect();
+        for id in &ids {
+            let conn = Connection::open(dir.path().join(format!("poi_{id}.sqlite"))).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pois (id INTEGER PRIMARY KEY, name TEXT, lat REAL, lng REAL);
+                 CREATE VIRTUAL TABLE pois_fts USING fts5(name, content='pois', content_rowid='id');",
+            )
+            .unwrap();
+            std::fs::write(dir.path().join(format!("poi_{id}.meta")), "p").unwrap();
+        }
+        let g = current_tiles(dir.path(), &[]);
+        g.manifest.lock().unwrap().as_mut().unwrap().pois = ids.iter().cloned().collect();
+        let rt = crate::location::get_shared_runtime();
+        for id in &ids[..TileGeocoder::MAX_LOADED_TILES] {
+            g.ensure_pois_tile_within(id, rt, None).unwrap();
+        }
+        g.ensure_pois_tile_within("p00", rt, None).unwrap();
+        g.ensure_pois_tile_within(&ids[TileGeocoder::MAX_LOADED_TILES], rt, None).unwrap();
+        let open = g.loaded_pois.lock().unwrap();
+        assert!(open.contains_key("p00"), "the place tile asked for again was closed");
+        assert!(!open.contains_key("p01"));
     }
 
     /// A search that finds nothing must still return.
@@ -4587,9 +6431,9 @@ mod manifest_cache_tests {
     const BODY: &str = r#"{"version":"4.0","updated_at":"2026-09-13T23:21:11Z","precision":4,"tiles":["9q9y","9q9z","dr5r"],"pois":["9q9y"],"pois_version":"p1"}"#;
 
     /// A throwaway geocoding root per test, removed on drop.
-    struct Root(std::path::PathBuf);
+    pub(super) struct Root(pub(super) std::path::PathBuf);
     impl Root {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "pgn_manifest_{}_{}_{}",
                 tag,
@@ -4600,7 +6444,7 @@ mod manifest_cache_tests {
             std::fs::create_dir_all(&dir).unwrap();
             Root(dir)
         }
-        fn path(&self) -> String {
+        pub(super) fn path(&self) -> String {
             self.0.to_string_lossy().to_string()
         }
     }
@@ -4615,7 +6459,9 @@ mod manifest_cache_tests {
     /// head (lowercased) and returns the full raw response. Every head is
     /// recorded, so a test can assert what went over the wire, or that
     /// nothing did.
-    fn start_cdn(respond: impl Fn(&str) -> String + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+    pub(super) fn start_cdn<R: Into<Vec<u8>>>(
+        respond: impl Fn(&str) -> R + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -4633,7 +6479,7 @@ mod manifest_cache_tests {
                 }
                 let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
                 seen.lock().unwrap().push(head.clone());
-                let _ = stream.write_all(respond(&head).as_bytes());
+                let _ = stream.write_all(&respond(&head).into());
             }
         });
         (format!("http://{}", addr), requests)
@@ -4648,12 +6494,12 @@ mod manifest_cache_tests {
         )
     }
 
-    fn not_found() -> String {
+    pub(super) fn not_found() -> String {
         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
     }
 
     /// A port nothing listens on: bind, note it, release it.
-    fn dead_url() -> String {
+    pub(super) fn dead_url() -> String {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         drop(l);
@@ -4789,5 +6635,1680 @@ mod manifest_cache_tests {
         let v3: Vec<&String> = seen.iter().filter(|h| h.starts_with("get /manifest-v3.json")).collect();
         assert!(v4.iter().all(|h| !h.contains("if-none-match")), "v3's etag must not be sent to v4");
         assert!(v3.last().unwrap().contains("if-none-match: \"etag-1\""));
+    }
+}
+
+/// What the device keeps follows the CDN: tiles and shards by the manifest's
+/// version of their family, city lists by asking whether they changed.
+#[cfg(test)]
+mod build_version_tests {
+    use super::manifest_cache_tests::{dead_url, not_found, start_cdn, Root};
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    const DAY_MS: i64 = 86_400_000;
+
+    fn now_ms() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    fn ok(body: &[u8], etag: &str) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"{}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            etag,
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn status(line: &str) -> Vec<u8> {
+        format!("HTTP/1.1 {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", line).into_bytes()
+    }
+
+    fn zst(data: &[u8]) -> Vec<u8> {
+        zstd::encode_all(data, 1).unwrap()
+    }
+
+    /// The request lines a CDN saw, in order.
+    fn asked(requests: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|h| h.split(' ').nth(1).unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if ready() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never happened: {}", what);
+    }
+
+    fn manifest(tiles_version: &str, addr_version: &str) -> ManifestV3 {
+        ManifestV3 {
+            version: "4.0".into(),
+            updated_at: "2026-11-19T15:36:39Z".into(),
+            precision: 4,
+            tiles: vec!["9q9y".into()],
+            pois: vec!["9q9y".into()],
+            pois_version: "p1".into(),
+            tiles_version: tiles_version.into(),
+            addr_version: addr_version.into(),
+            cities_version: String::new(),
+        }
+    }
+
+    // ------------------------------------------------------------------ URLs
+
+    #[test]
+    fn a_version_goes_into_the_url_escaped() {
+        assert_eq!(versioned("u".into(), ""), "u");
+        assert_eq!(versioned("u".into(), "21919fd87a81a9b0"), "u?v=21919fd87a81a9b0");
+        assert_eq!(versioned("u".into(), "2026-11-19T15:36:39Z"), "u?v=2026-11-19T15%3A36%3A39Z");
+        assert_eq!(versioned("u".into(), "a b&c=d#e"), "u?v=a%20b%26c%3Dd%23e");
+    }
+
+    #[test]
+    fn the_manifest_versions_are_read_and_a_manifest_without_them_parses() {
+        let v4: ManifestV3 = serde_json::from_str(
+            r#"{"version":"4.0","updated_at":"u","precision":4,"tiles":[],"tiles_version":"t","pois":[],"pois_version":"p","cities":["tier1"],"cities_version":"c","addr_version":"a","families_updated_at":"f"}"#,
+        )
+        .unwrap();
+        assert_eq!((v4.tiles_version.as_str(), v4.addr_version.as_str(), v4.cities_version.as_str()), ("t", "a", "c"));
+        let v3: ManifestV3 =
+            serde_json::from_str(r#"{"version":"3.0","updated_at":"u","precision":4,"tiles":[]}"#).unwrap();
+        assert_eq!((v3.tiles_version.as_str(), v3.addr_version.as_str(), v3.cities_version.as_str()), ("", "", ""));
+        let root = Root::new("cities-version");
+        let g = TileGeocoder::with_base_url(root.path(), "http://127.0.0.1:9".into());
+        assert_eq!(g.cities_version(), "", "no manifest");
+        g.install_manifest(v4);
+        assert_eq!(g.cities_version(), "c");
+    }
+
+    #[test]
+    fn tiles_and_poi_tiles_are_asked_for_under_their_own_versions() {
+        let rt = crate::location::get_shared_runtime();
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(b"x"), "e"));
+        let root = Root::new("urls");
+        let g = TileGeocoder::with_base_url(root.path(), url.clone());
+        g.install_manifest(manifest("t1", "a1"));
+        g.download_tile("9q9y", rt).unwrap();
+        let _ = g.ensure_pois_tile_within("9q9y", rt, None);
+        assert_eq!(asked(&requests), ["/tiles/9q9y.sqlite.zst?v=t1", "/pois/9q9y.sqlite.zst?v=p1"]);
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("tile_9q9y.meta")).unwrap(),
+            "2026-11-19T15:36:39Z",
+            "a cached tile is still checked against updated_at"
+        );
+
+        // A manifest without a tiles version: updated_at, which the manifest
+        // always has.
+        let older = TileGeocoder::with_base_url(root.path(), url);
+        older.install_manifest(manifest("", ""));
+        older.download_tile("9q9y", rt).unwrap();
+        assert_eq!(
+            asked(&requests).last().unwrap(),
+            "/tiles/9q9y.sqlite.zst?v=2026-11-19t15%3a36%3a39z",
+            "(the stand-in lowercases what it records)"
+        );
+    }
+
+    // ---------------------------------------------------------------- shards
+
+    /// A shard that names one tile for every street.
+    fn shard(tile: &str) -> Vec<u8> {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE addr_index (street_norm TEXT, tile_id TEXT);
+             CREATE TABLE poi_index (poi_norm TEXT, tile_id TEXT);
+             INSERT INTO addr_index VALUES ('main street', '{}');",
+            tile
+        ))
+        .unwrap();
+        file_of(&conn)
+    }
+
+    fn file_of(conn: &Connection) -> Vec<u8> {
+        let root = Root::new("file");
+        let path = root.0.join("x.sqlite");
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        std::fs::read(path).unwrap()
+    }
+
+    fn shard_on_disk(root: &Root, tile: &str, version: Option<&str>) {
+        std::fs::create_dir_all(root.0.join("addr")).unwrap();
+        std::fs::write(root.0.join("addr/7.sqlite"), shard(tile)).unwrap();
+        if let Some(v) = version {
+            std::fs::write(root.0.join("addr/7.meta"), v).unwrap();
+        }
+    }
+
+    fn lookup(g: &TileGeocoder) -> Vec<String> {
+        g.lookup_city_shard_tiles(7, "main".into())
+    }
+
+    #[test]
+    fn a_shard_is_asked_for_under_its_version_and_then_kept() {
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&shard("new1")), "e"));
+        let root = Root::new("shard_first");
+        let g = TileGeocoder::with_base_url(root.path(), url);
+        g.install_manifest(manifest("t1", "a1"));
+        assert_eq!(lookup(&g), ["new1"]);
+        assert_eq!(lookup(&g), ["new1"]);
+        assert_eq!(asked(&requests), ["/addr/7.sqlite.zst?v=a1"]);
+        let on_disk = Connection::open_with_flags(root.0.join("addr/7.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(crate::tile_search::is_folded(&on_disk), "folded when first read");
+        for left in ["addr/7.sqlite.tmp", "addr/7.sqlite.fold", "addr/7.sqlite-journal"] {
+            assert!(!root.0.join(left).exists(), "{left}");
+        }
+    }
+
+    /// One kept from before shards were folded too, through a copy put in its
+    /// place: a lookup reading the old file meanwhile reads it as it was.
+    /// Written in place, its reader would see the new column, and a new version
+    /// renamed over it at that moment can corrupt the file.
+    #[test]
+    fn a_shard_from_before_folding_is_folded_once_and_never_in_place() {
+        let root = Root::new("shard_unfolded");
+        shard_on_disk(&root, "old1", Some("a1"));
+        let file = root.0.join("addr/7.sqlite");
+        let reading = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(!crate::tile_search::is_folded(&reading));
+        let g = TileGeocoder::with_base_url(root.path(), dead_url());
+        g.install_manifest(manifest("t1", "a1"));
+        assert_eq!(lookup(&g), ["old1"]);
+        let now = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(crate::tile_search::is_folded(&now));
+        assert!(!crate::tile_search::is_folded(&reading), "the file being read was not written");
+        assert_eq!(reading.query_row("SELECT count(*) FROM addr_index", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert!(!root.0.join("addr/7.sqlite.fold").exists() && !root.0.join("addr/7.sqlite-journal").exists());
+        assert_eq!(std::fs::read_to_string(root.0.join("addr/7.meta")).unwrap(), "a1");
+        assert_eq!(lookup(&g), ["old1"]);
+    }
+
+    #[test]
+    fn a_shard_with_a_journal_beside_it_is_downloaded_again() {
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&shard("new1")), "e"));
+        let root = Root::new("shard_journal");
+        shard_on_disk(&root, "old1", Some("a1"));
+        std::fs::write(root.0.join("addr/7.sqlite-journal"), b"left by a write that stopped").unwrap();
+        let g = TileGeocoder::with_base_url(root.path(), url);
+        g.install_manifest(manifest("t1", "a1"));
+        assert_eq!(lookup(&g), ["new1"]);
+        assert_eq!(asked(&requests).len(), 1);
+        assert!(!root.0.join("addr/7.sqlite-journal").exists());
+    }
+
+    /// A shard whose names cannot be folded is read as it came (folded row by
+    /// row), and not copied and tried again at every lookup.
+    #[test]
+    fn a_shard_that_cannot_be_folded_is_read_as_it_came() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE addr_index (street_norm TEXT, tile_id TEXT);
+             CREATE TABLE poi_index (poi_norm TEXT, tile_id TEXT);
+             INSERT INTO addr_index VALUES ('main street', 'new1');
+             CREATE TRIGGER no_writes BEFORE UPDATE ON addr_index BEGIN SELECT RAISE(ABORT, 'read only'); END;",
+        )
+        .unwrap();
+        let data = file_of(&conn);
+        let (url, _requests) = start_cdn(move |_: &str| ok(&zst(&data), "e"));
+        let root = Root::new("shard_unfoldable");
+        let g = TileGeocoder::with_base_url(root.path(), url);
+        g.install_manifest(manifest("t1", "a1"));
+        assert_eq!(lookup(&g), ["new1"]);
+        let on_disk = Connection::open_with_flags(root.0.join("addr/7.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(!crate::tile_search::is_folded(&on_disk));
+        assert!(!root.0.join("addr/7.sqlite.tmp").exists());
+        // A try would copy over this and remove it.
+        std::fs::write(root.0.join("addr/7.sqlite.fold"), b"untouched").unwrap();
+        assert_eq!(lookup(&g), ["new1"]);
+        assert_eq!(std::fs::read(root.0.join("addr/7.sqlite.fold")).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn a_shard_of_an_earlier_build_is_downloaded_again() {
+        for kept in [None, Some("a0")] {
+            let (url, requests) = start_cdn(|_: &str| ok(&zst(&shard("new1")), "e"));
+            let root = Root::new("shard_old");
+            shard_on_disk(&root, "old1", kept);
+            let g = TileGeocoder::with_base_url(root.path(), url);
+            g.install_manifest(manifest("t1", "a1"));
+            assert_eq!(lookup(&g), ["new1"], "kept under {:?}", kept);
+            assert_eq!(lookup(&g), ["new1"]);
+            assert_eq!(asked(&requests).len(), 1);
+            assert_eq!(std::fs::read_to_string(root.0.join("addr/7.meta")).unwrap(), "a1");
+        }
+    }
+
+    /// Without the pause every keystroke would wait for a server that is not
+    /// answering.
+    #[test]
+    fn a_shard_that_cannot_be_refreshed_is_used_as_it_is_and_asked_for_once() {
+        let (url, requests) = start_cdn(|_: &str| status("503 Service Unavailable"));
+        let root = Root::new("shard_503");
+        shard_on_disk(&root, "old1", Some("a0"));
+        let g = TileGeocoder::with_base_url(root.path(), url);
+        g.install_manifest(manifest("t1", "a1"));
+        assert_eq!(lookup(&g), ["old1"]);
+        assert_eq!(lookup(&g), ["old1"]);
+        assert_eq!(asked(&requests).len(), 1);
+        assert_eq!(std::fs::read_to_string(root.0.join("addr/7.meta")).unwrap(), "a0");
+
+        let offline = TileGeocoder::with_base_url(root.path(), dead_url());
+        offline.install_manifest(manifest("t1", "a1"));
+        assert_eq!(lookup(&offline), ["old1"]);
+    }
+
+    #[test]
+    fn a_download_that_is_not_a_zstd_file_leaves_the_shard() {
+        let (url, _requests) = start_cdn(|_: &str| ok(b"<html>", "e"));
+        let root = Root::new("shard_html");
+        shard_on_disk(&root, "old1", Some("a0"));
+        let g = TileGeocoder::with_base_url(root.path(), url);
+        g.install_manifest(manifest("t1", "a1"));
+        assert_eq!(lookup(&g), ["old1"]);
+    }
+
+    #[test]
+    fn a_shard_the_new_build_does_not_have_is_dropped() {
+        let (url, _requests) = start_cdn(|_: &str| not_found());
+        let root = Root::new("shard_404");
+        shard_on_disk(&root, "old1", Some("a0"));
+        let g = TileGeocoder::with_base_url(root.path(), url);
+        g.install_manifest(manifest("t1", "a1"));
+        assert!(lookup(&g).is_empty());
+        assert!(!root.0.join("addr/7.sqlite").exists());
+        assert!(!root.0.join("addr/7.meta").exists());
+    }
+
+    #[test]
+    fn without_a_shard_version_a_shard_is_used_without_asking() {
+        let root = Root::new("shard_noversion");
+        shard_on_disk(&root, "old1", None);
+        let g = TileGeocoder::with_base_url(root.path(), dead_url());
+        assert_eq!(lookup(&g), ["old1"], "no manifest yet");
+        g.install_manifest(manifest("t1", ""));
+        assert_eq!(lookup(&g), ["old1"], "a manifest without addr_version");
+        assert!(g.shard_refresh_failed.lock().unwrap().is_empty(), "nothing was asked");
+    }
+
+    #[test]
+    fn clear_cache_takes_the_shard_sidecars() {
+        let root = Root::new("shard_clear");
+        shard_on_disk(&root, "old1", Some("a0"));
+        TileGeocoder::with_base_url(root.path(), dead_url()).clear_cache().unwrap();
+        assert!(!root.0.join("addr").exists());
+    }
+
+    // ------------------------------------------------------------ city lists
+
+    /// A published city list holding one town.
+    fn list(town: &str) -> Vec<u8> {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cities (
+                 geoname_id INTEGER PRIMARY KEY, name TEXT, ascii_name TEXT,
+                 country_code TEXT, admin1 TEXT, population INTEGER,
+                 lat REAL, lng REAL, tile_id TEXT, tile_ids TEXT, has_shard INTEGER);
+             CREATE VIRTUAL TABLE cities_fts USING fts5(name, ascii_name);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO cities VALUES (1, ?1, ?1, 'US', '', 1000, 0, 0, 'aaaa', '', 0)", [town]).unwrap();
+        conn.execute("INSERT INTO cities_fts (rowid, name, ascii_name) VALUES (1, ?1, ?1)", [town]).unwrap();
+        file_of(&conn)
+    }
+
+    const TIER1: &str = "cities-tier1.sqlite";
+    const COUNTRY: &str = "cities-country.sqlite";
+
+    /// A tier 1 on the device that holds "Oldtown".
+    fn old_tier1(root: &Root, meta: Option<CityListMeta>, file_age: Duration) -> std::path::PathBuf {
+        let path = root.0.join(TIER1);
+        std::fs::write(&path, list("Oldtown")).unwrap();
+        if let Some(meta) = meta {
+            meta.write(&path);
+        }
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::now() - file_age).unwrap();
+        path
+    }
+
+    fn meta(source: String, days: i64) -> CityListMeta {
+        CityListMeta {
+            source,
+            etag: Some("\"old\"".into()),
+            last_modified: None,
+            checked_at_ms: now_ms() - days * DAY_MS,
+        }
+    }
+
+    fn finds(idx: &CityIndex, town: &str) -> bool {
+        idx.search(town.into(), 5).iter().any(|r| r.name == town)
+    }
+
+    const MONTH: Duration = Duration::from_secs(30 * 86_400);
+    const FRESH: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_list_answers_at_once_and_is_replaced_behind_the_search() {
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&list("Newtown")), "new"));
+        let root = Root::new("list_replaced");
+        let path = old_tier1(&root, Some(meta(format!("{}/cities/t1.zst", url), 8)), MONTH);
+        let idx = CityIndex::new(root.path());
+        assert!(finds(&idx, "Oldtown"), "the copy on the device answers this search");
+        eventually("the new list is in use", || finds(&idx, "Newtown"));
+        assert!(!finds(&idx, "Oldtown"));
+        assert_eq!(requests.lock().unwrap().len(), 1, "one question for all those searches");
+        assert!(requests.lock().unwrap()[0].contains("if-none-match: \"old\""));
+        let kept = CityListMeta::read(&path).unwrap();
+        assert_eq!(kept.etag.as_deref(), Some("\"new\""));
+        assert!(now_ms() - kept.checked_at_ms < 60_000);
+        assert!(finds(&CityIndex::new(root.path()), "Newtown"), "and on disk");
+        assert!(!root.0.join("cities-tier1.sqlite.new").exists());
+    }
+
+    /// The apps search with this one only, so it has to ask too.
+    #[test]
+    fn a_ranked_search_replaces_a_list_behind_it_as_well() {
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&list("Newtown")), "new"));
+        let root = Root::new("list_replaced_ranked");
+        old_tier1(&root, Some(meta(format!("{}/cities/t1.zst", url), 8)), MONTH);
+        let idx = CityIndex::new(root.path());
+        let finds = |town: &str| {
+            let options = crate::town_search::CitySearchOptions {
+                focus_lat: None,
+                focus_lng: None,
+                home_country: None,
+                languages: vec![],
+                typing: true,
+                nearly: true,
+            };
+            idx.search_ranked(town.into(), 5, options).iter().any(|r| r.name == town)
+        };
+        assert!(finds("Oldtown"));
+        eventually("the new list is in use", || finds("Newtown"));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unchanged_list_costs_one_empty_answer() {
+        let (url, requests) = start_cdn(|_: &str| status("304 Not Modified"));
+        let root = Root::new("list_304");
+        let path = old_tier1(&root, Some(meta(format!("{}/cities/t1.zst", url), 8)), MONTH);
+        let idx = CityIndex::new(root.path());
+        assert!(finds(&idx, "Oldtown"));
+        eventually("the check is recorded", || {
+            CityListMeta::read(&path).is_some_and(|m| now_ms() - m.checked_at_ms < 60_000)
+        });
+        let again = CityIndex::new(root.path());
+        assert!(finds(&again, "Oldtown"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(requests.lock().unwrap().len(), 1, "checked today, so the next start asks nothing");
+        assert_eq!(CityListMeta::read(&path).unwrap().etag.as_deref(), Some("\"old\""));
+    }
+
+    #[test]
+    fn a_list_checked_this_week_is_not_asked_about() {
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&list("Newtown")), "new"));
+        let root = Root::new("list_fresh");
+        old_tier1(&root, Some(meta(format!("{}/cities/t1.zst", url), 6)), MONTH);
+        let idx = CityIndex::new(root.path());
+        assert!(finds(&idx, "Oldtown"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    /// A new version of the town lists in the manifest: a list checked this week
+    /// is asked about at its next search, once for that version.
+    #[test]
+    fn a_new_version_of_the_lists_asks_about_one_checked_this_week() {
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&list("Newtown")), "new"));
+        let root = Root::new("list_version");
+        old_tier1(&root, Some(meta(format!("{}/cities/t1.zst", url), 1)), MONTH);
+        let idx = CityIndex::new(root.path());
+        idx.follow_lists_version(String::new());
+        assert!(finds(&idx, "Oldtown"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(requests.lock().unwrap().is_empty(), "no version: the week stands");
+
+        idx.follow_lists_version("c1".into());
+        assert!(finds(&idx, "Oldtown"), "the copy here answers this search");
+        eventually("the new list is in use", || finds(&idx, "Newtown"));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        let again = CityIndex::new(root.path());
+        again.follow_lists_version("c1".into());
+        assert!(finds(&again, "Newtown"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(requests.lock().unwrap().len(), 1, "once for a version");
+    }
+
+    /// Every list on every device today: no sidecar, and as old as its file.
+    #[test]
+    fn a_list_from_before_the_sidecars_is_as_old_as_its_file() {
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&list("Newtown")), "new"));
+        let root = Root::new("list_nosidecar");
+        old_tier1(&root, None, MONTH);
+        let mut idx = CityIndex::new(root.path());
+        idx.cdn_url = url;
+        assert!(finds(&idx, "Oldtown"));
+        eventually("the new list is in use", || finds(&idx, "Newtown"));
+        assert_eq!(asked(&requests), ["/cities/cities-tier1.sqlite.zst"]);
+        assert!(!requests.lock().unwrap()[0].contains("if-none-match"));
+
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&list("Newtown")), "new"));
+        let root = Root::new("list_nosidecar_new");
+        old_tier1(&root, None, FRESH);
+        let mut idx = CityIndex::new(root.path());
+        idx.cdn_url = url;
+        assert!(finds(&idx, "Oldtown"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(requests.lock().unwrap().is_empty(), "written a minute ago");
+    }
+
+    /// The published URL of a tier kept without a sidecar is the one the apps
+    /// pass to `ensure_tier1`.
+    #[test]
+    fn a_tier_is_published_where_the_apps_ask_for_it() {
+        let idx = CityIndex::new(Root::new("list_url").path());
+        assert_eq!(
+            format!("{}/cities/{}.zst", idx.cdn_url, CityIndex::tier_filename(1)),
+            "https://geocoding.pingolin.com/cities/cities-tier1.sqlite.zst"
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_list_never_takes_the_place_of_one() {
+        for (what, body) in [
+            ("not zstd", b"<html>".to_vec()),
+            ("not sqlite", zst(b"<html>")),
+            ("another database", zst(&shard("x"))),
+        ] {
+            let (url, requests) = start_cdn(move |_: &str| ok(&body, "new"));
+            let root = Root::new("list_bad");
+            let path = old_tier1(&root, Some(meta(format!("{}/cities/t1.zst", url), 8)), MONTH);
+            let idx = CityIndex::new(root.path());
+            assert!(finds(&idx, "Oldtown"));
+            eventually("the CDN is asked", || !requests.lock().unwrap().is_empty());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(finds(&idx, "Oldtown"), "{}", what);
+            assert!(finds(&CityIndex::new(root.path()), "Oldtown"), "{}", what);
+            assert_eq!(CityListMeta::read(&path).unwrap().etag.as_deref(), Some("\"old\""), "{}", what);
+            assert!(!root.0.join("cities-tier1.sqlite.new").exists(), "{}", what);
+        }
+    }
+
+    #[test]
+    fn without_a_connection_the_list_stays_and_the_question_waits_an_hour() {
+        let root = Root::new("list_offline");
+        let path = old_tier1(&root, Some(meta(format!("{}/cities/t1.zst", dead_url()), 8)), MONTH);
+        let idx = CityIndex::new(root.path());
+        assert!(finds(&idx, "Oldtown"));
+        let next = idx.recheck_at_ms.lock().unwrap()[1];
+        assert!((next - now_ms() - CITY_LIST_RETRY_MS).abs() < 60_000);
+        assert!(finds(&idx, "Oldtown"));
+        assert_eq!(idx.recheck_at_ms.lock().unwrap()[1], next, "not put off by the next search");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(CityListMeta::read(&path).unwrap().is_due(now_ms()), "and still due for the next start");
+    }
+
+    /// "Clear cache" while a new list is on its way: it must not come back.
+    #[test]
+    fn a_list_cleared_meanwhile_stays_cleared() {
+        let (answer, wait) = std::sync::mpsc::channel::<()>();
+        let (url, requests) = start_cdn(move |_: &str| {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            ok(&zst(&list("Newtown")), "new")
+        });
+        let root = Root::new("list_cleared");
+        old_tier1(&root, Some(meta(format!("{}/cities/t1.zst", url), 8)), MONTH);
+        let idx = CityIndex::new(root.path());
+        assert!(finds(&idx, "Oldtown"));
+        eventually("the CDN is asked", || !requests.lock().unwrap().is_empty());
+        idx.clear_cache().unwrap();
+        answer.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!idx.is_tier1_loaded());
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0, "no list, no sidecar, nothing staged");
+    }
+
+    #[test]
+    fn a_first_download_records_where_it_came_from() {
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&list("Newtown")), "new"));
+        let root = Root::new("list_first");
+        let idx = CityIndex::new(root.path());
+        let source = format!("{}/cities/cities-tier1.sqlite.zst", url);
+        idx.ensure_tier1(source.clone()).unwrap();
+        assert!(finds(&idx, "Newtown"));
+        let kept = CityListMeta::read(&root.0.join(TIER1)).unwrap();
+        assert_eq!((kept.source, kept.etag.as_deref()), (source, Some("\"new\"")));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(requests.lock().unwrap().len(), 1, "just downloaded, so the search asks nothing");
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_list_is_downloaded_again() {
+        let (url, _requests) = start_cdn(|_: &str| ok(&zst(&list("Newtown")), "new"));
+        let root = Root::new("list_damaged");
+        std::fs::write(root.0.join(TIER1), b"cut short").unwrap();
+        let idx = CityIndex::new(root.path());
+        assert!(!idx.is_tier1_loaded());
+        idx.ensure_tier1(format!("{}/cities/cities-tier1.sqlite.zst", url)).unwrap();
+        assert!(finds(&idx, "Newtown"));
+    }
+
+    #[test]
+    fn a_tier_that_is_not_published_is_an_error() {
+        let (url, requests) = start_cdn(|_: &str| not_found());
+        let root = Root::new("list_404");
+        let idx = CityIndex::new(root.path());
+        assert!(idx.ensure_tier1(format!("{}/cities/cities-tier1.sqlite.zst", url)).is_err());
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert!(!idx.is_tier1_loaded());
+    }
+
+    #[test]
+    fn the_country_list_is_used_replaced_and_told_apart() {
+        let (url, requests) = start_cdn(|head: &str| {
+            if head.starts_with("get /us.zst") {
+                ok(&zst(&list("Springfield")), "us")
+            } else if head.starts_with("get /fr.zst") {
+                ok(&zst(&list("Nantes")), "fr")
+            } else {
+                not_found().into_bytes()
+            }
+        });
+        let root = Root::new("country");
+        let path = root.0.join(COUNTRY);
+
+        // First download.
+        let first = CityIndex::new(root.path());
+        assert!(first.ensure_country_tier(format!("{}/us.zst", url)).unwrap());
+        assert!(finds(&first, "Springfield"));
+        assert_eq!(asked(&requests), ["/us.zst"]);
+
+        // The next start finds it on disk and asks nothing.
+        let second = CityIndex::new(root.path());
+        assert!(second.ensure_country_tier(format!("{}/us.zst", url)).unwrap());
+        assert_eq!(asked(&requests), ["/us.zst"]);
+
+        // Another country is not answered from it.
+        let moved = CityIndex::new(root.path());
+        assert!(moved.ensure_country_tier(format!("{}/fr.zst", url)).unwrap());
+        assert!(finds(&moved, "Nantes"));
+        assert!(!finds(&moved, "Springfield"));
+        assert_eq!(asked(&requests), ["/us.zst", "/fr.zst"]);
+        assert_eq!(CityListMeta::read(&path).unwrap().source, format!("{}/fr.zst", url));
+
+        // A country without a file: a miss.
+        let nowhere = CityIndex::new(root.path());
+        assert!(!nowhere.ensure_country_tier(format!("{}/aq.zst", url)).unwrap());
+        assert!(!nowhere.is_country_tier_loaded());
+    }
+
+    #[test]
+    fn a_country_list_from_before_the_sidecars_is_used_and_replaced_behind_the_search() {
+        let (url, requests) = start_cdn(|_: &str| ok(&zst(&list("Newtown")), "new"));
+        let root = Root::new("country_old");
+        let path = root.0.join(COUNTRY);
+        std::fs::write(&path, list("Oldtown")).unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::now() - MONTH).unwrap();
+        let idx = CityIndex::new(root.path());
+        assert!(idx.ensure_country_tier(format!("{}/us.zst", url)).unwrap());
+        assert!(requests.lock().unwrap().is_empty(), "opening it waits for nothing");
+        assert!(finds(&idx, "Oldtown"));
+        eventually("the new list is in use", || finds(&idx, "Newtown"));
+        assert_eq!(asked(&requests), ["/us.zst"]);
+    }
+
+    #[test]
+    fn clear_cache_takes_the_sidecars() {
+        let root = Root::new("list_clear");
+        old_tier1(&root, Some(meta("s".into(), 1)), MONTH);
+        std::fs::write(root.0.join("cities-tier1.sqlite.new"), b"x").unwrap();
+        std::fs::write(root.0.join("cities-country.meta"), b"x").unwrap();
+        CityIndex::new(root.path()).clear_cache().unwrap();
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod compact_download_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    const AREAS: &[u8] = include_bytes!("../tests/data/compact-sample-areas.bin");
+    const PLACES: &[u8] = include_bytes!("../tests/data/compact-sample-places.bin");
+
+    /// Files by path, with byte ranges; anything else is a 404. Every request is logged.
+    pub(super) fn serve(files: HashMap<String, Vec<u8>>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap_or("").to_string();
+                let range = req.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(|r| r.trim().to_string()));
+                log.lock().unwrap().push(match &range { Some(r) => format!("{path} {r}"), None => path.clone() });
+                let (status, body) = match (files.get(&path), range) {
+                    (Some(f), Some(r)) => {
+                        let (a, b) = r.split_once('-').unwrap();
+                        let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+                        ("206 Partial Content", f[a..=b.min(f.len() - 1)].to_vec())
+                    }
+                    (Some(f), None) => ("200 OK", f.clone()),
+                    (None, _) => ("404 Not Found", Vec::new()),
+                };
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            }
+        });
+        (base, asked)
+    }
+
+    fn sha(b: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(b))
+    }
+
+    fn compact_manifest(areas_from: &str, areas: &[u8]) -> Vec<u8> {
+        serde_json::json!({"version": 1, "families": {
+            "areas": {"version": "a1", "path": "compact-v1/areas/", "source_version": areas_from,
+                      "regions": {"9q9": {"bytes": areas.len(), "sha256": sha(areas), "cells": 3}}},
+            "places": {"version": "pl1", "path": "compact-v1/places/", "source_version": "p1",
+                       "regions": {"9q9": {"bytes": PLACES.len(), "sha256": sha(PLACES), "cells": 1}}}}})
+        .to_string()
+        .into_bytes()
+    }
+
+    /// The area file as the CDN has it today, with one address of its own: what
+    /// the fallback downloads.
+    fn classic_tile(street: &str) -> Vec<u8> {
+        // Tests run side by side: each tile in a folder of its own.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pgn_classic_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE addresses (id INTEGER PRIMARY KEY, text TEXT, house_number TEXT, street TEXT, city TEXT,
+                 state TEXT, postcode TEXT, country TEXT, lat REAL, lng REAL, source TEXT, confidence REAL);
+             CREATE TABLE pois (id INTEGER PRIMARY KEY, name TEXT, lat REAL, lng REAL, city TEXT, state TEXT, country TEXT);
+             CREATE VIRTUAL TABLE addresses_fts USING fts5(text, content='addresses', content_rowid='id');",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO addresses (text, house_number, street, city, state, lat, lng, confidence)
+                      VALUES (?1, '1', ?2, 'Ripon', 'CA', 37.74, -121.12, 1.0)", rusqlite::params![format!("1 {street}"), street]).unwrap();
+        conn.execute_batch("INSERT INTO addresses_fts(addresses_fts) VALUES('rebuild');").unwrap();
+        drop(conn);
+        let raw = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        zstd::encode_all(raw.as_slice(), 3).unwrap()
+    }
+
+    fn geocoder(name: &str, base: &str) -> (TileGeocoder, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pgn_compact_dl_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = TileGeocoder::with_base_url(dir.to_string_lossy().to_string(), base.to_string());
+        g.install_manifest(ManifestV3 {
+            version: "4.0".into(),
+            updated_at: "u1".into(),
+            precision: 4,
+            tiles: vec!["9q9y".into(), "9q9yb".into(), "9q9z".into()],
+            pois: vec!["9q9y".into()],
+            pois_version: "p1".into(),
+            tiles_version: "t1".into(),
+            addr_version: String::new(),
+            cities_version: String::new(),
+        });
+        (g, dir)
+    }
+
+    fn files(areas_from: &str, areas: &[u8]) -> HashMap<String, Vec<u8>> {
+        HashMap::from([
+            ("/compact-v1/manifest-compact-v1.json".to_string(), compact_manifest(areas_from, areas)),
+            ("/compact-v1/areas/9q9.bin".to_string(), areas.to_vec()),
+            ("/compact-v1/places/9q9.bin".to_string(), PLACES.to_vec()),
+            ("/tiles/9q9y.sqlite.zst".to_string(), classic_tile("Fallback Road")),
+        ])
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    /// The area and place files come from their compact cells: the manifest, a
+    /// pack's directory and the cell, never the file itself; and they are searched
+    /// as the files are.
+    #[test]
+    fn the_files_come_from_their_compact_cells() {
+        let (base, asked) = serve(files("t1", AREAS));
+        let (g, dir) = geocoder("on", &base);
+        g.set_compact_files(true);
+        let rt = rt();
+        g.download_tile("9q9y", &rt).unwrap();
+        g.download_tile("9q9yb", &rt).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("tile_9q9y.meta")).unwrap(), "u1", "the staleness check reads what it always read");
+        g.load_tile_from_disk("9q9y", dir.join("tile_9q9y.sqlite").to_str().unwrap()).unwrap();
+        let rows = g.forward_near("1220 canal drive", 5, Some(37.7417), Some(-121.1244));
+        assert_eq!(rows.first().map(|r| r.text.clone()), Some("1220 Canal Drive".to_string()), "{rows:?}");
+        g.ensure_pois_tile_within("9q9y", &rt, None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("poi_9q9y.meta")).unwrap(), "p1");
+        let asked = asked.lock().unwrap().clone();
+        assert!(!asked.iter().any(|a| a.starts_with("/tiles/") || a.starts_with("/pois/")), "{asked:?}");
+        assert_eq!(asked.iter().filter(|a| a.starts_with("/compact-v1/manifest")).count(), 1, "the manifest once: {asked:?}");
+        assert_eq!(asked.iter().filter(|a| a.starts_with("/compact-v1/areas/9q9.bin 0-")).count(), 1, "the directory once for two cells: {asked:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Compact files of another version than the app's files are not taken: the
+    /// file itself is.
+    #[test]
+    fn compact_files_of_another_version_are_not_taken() {
+        let (base, asked) = serve(files("t0", AREAS));
+        let (g, dir) = geocoder("version", &base);
+        g.set_compact_files(true);
+        g.download_tile("9q9y", &rt()).unwrap();
+        let conn = Connection::open(dir.join("tile_9q9y.sqlite")).unwrap();
+        let text: String = conn.query_row("SELECT text FROM addresses", [], |r| r.get(0)).unwrap();
+        assert_eq!(text, "1 Fallback Road");
+        let asked = asked.lock().unwrap().clone();
+        assert!(!asked.iter().any(|a| a.starts_with("/compact-v1/areas/")), "{asked:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Off unless turned on (COMPACT_FILES_ENABLED): not even the compact manifest
+    /// is asked for.
+    #[test]
+    fn off_by_default() {
+        let (base, asked) = serve(files("t1", AREAS));
+        let (g, dir) = geocoder("off", &base);
+        g.download_tile("9q9y", &rt()).unwrap();
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked, ["/tiles/9q9y.sqlite.zst"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A damaged cell is not written: the file itself is downloaded instead.
+    #[test]
+    fn a_damaged_cell_falls_back_to_the_file() {
+        let mut damaged = AREAS.to_vec();
+        let first = crate::compact::parse_directory(AREAS).unwrap()[0].clone();
+        damaged[first.offset as usize + 10] ^= 0x01;
+        let (base, _) = serve(files("t1", &damaged));
+        let (g, dir) = geocoder("damaged", &base);
+        g.set_compact_files(true);
+        g.download_tile("9q9y", &rt()).unwrap();
+        let conn = Connection::open(dir.join("tile_9q9y.sqlite")).unwrap();
+        let text: String = conn.query_row("SELECT text FROM addresses", [], |r| r.get(0)).unwrap();
+        assert_eq!(text, "1 Fallback Road");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod landmark_search_tests {
+    use super::*;
+
+    type Place<'a> = (i64, &'a str, &'a str, &'a str, &'a str, f64, f64, i64, &'a str);
+
+    /// A list of well-known places as the build writes it:
+    /// (id, name, own names, names by language, country, lat, lng, popularity, locality).
+    fn write_list(conn: &Connection, places: &[Place]) {
+        conn.execute_batch(
+            "CREATE TABLE cities (geoname_id INTEGER PRIMARY KEY, name TEXT NOT NULL, ascii_name TEXT NOT NULL,
+                 alt_names TEXT NOT NULL DEFAULT '', country_code TEXT NOT NULL, admin1 TEXT NOT NULL, lat REAL NOT NULL,
+                 lng REAL NOT NULL, population INTEGER NOT NULL, own_names TEXT NOT NULL DEFAULT '', lang_names TEXT NOT NULL DEFAULT '',
+                 tile_id TEXT NOT NULL, tile_ids TEXT NOT NULL DEFAULT '', has_shard INTEGER NOT NULL DEFAULT 0,
+                 popularity INTEGER NOT NULL, category TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT '',
+                 locality TEXT NOT NULL DEFAULT '', wikidata TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL);
+             CREATE VIRTUAL TABLE cities_fts USING fts5(name, ascii_name, alt_names, admin1, country_code,
+                 content='cities', content_rowid='geoname_id', tokenize='unicode61 remove_diacritics 2');",
+        )
+        .unwrap();
+        for (id, name, own, lang, cc, lat, lng, popularity, locality) in places {
+            let alt: Vec<String> = own.split(", ").chain(lang.split(", ").map(|l| l.split_once(':').map_or(l, |x| x.1)))
+                .filter(|n| !n.is_empty()).map(|n| n.to_lowercase()).collect();
+            conn.execute(
+                "INSERT INTO cities (geoname_id, name, ascii_name, alt_names, country_code, admin1, lat, lng, population,
+                     own_names, lang_names, tile_id, popularity, region, locality, source_id)
+                 VALUES (?1, ?2, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, ?9, 'u09t', ?7, 'Region', ?10, 'osm')",
+                rusqlite::params![id, name, alt.join(", "), cc, lat, lng, popularity, own, lang, locality],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("INSERT INTO cities_fts(cities_fts) VALUES('rebuild');").unwrap();
+    }
+
+    const PLACES: &[Place<'static>] = &[
+        (1, "Eiffel Tower", "Tour Eiffel", "de:Eiffelturm, es:Torre Eiffel", "FR", 48.8588, 2.2943, 79200, "Paris"),
+        (2, "Novotel Paris Centre Eiffel Tower", "", "", "FR", 48.8510, 2.2880, 15400, "Paris"),
+        (3, "Statue of Liberty", "", "", "US", 40.6892, -74.0445, 70200, "New York"),
+        (4, "Gallo Center for the Arts", "", "", "US", 37.6396, -120.9969, 12000, ""),
+    ];
+
+    fn index() -> CityIndex {
+        let idx = CityIndex::new(std::env::temp_dir().join(format!("pgn_landmarks_{}", std::process::id())).to_string_lossy().to_string());
+        let conn = Connection::open_in_memory().unwrap();
+        write_list(&conn, PLACES);
+        *idx.landmarks1.lock().unwrap() = Some(conn);
+        let towns = Connection::open_in_memory().unwrap();
+        write_list(&towns, &[(2988507, "Paris", "", "", "FR", 48.8534, 2.3488, 2138551, "")]);
+        *idx.tier1.lock().unwrap() = Some(towns);
+        idx
+    }
+
+    fn from(home: &str, languages: &[&str]) -> CitySearchOptions {
+        CitySearchOptions {
+            focus_lat: Some(37.64),
+            focus_lng: Some(-120.99),
+            home_country: Some(home.to_string()),
+            languages: languages.iter().map(|l| l.to_string()).collect(),
+            typing: false,
+            nearly: true,
+        }
+    }
+
+    /// The Eiffel Tower by its English name, by its French one as everyone may, and
+    /// in German for someone who uses German; where it is comes with it.
+    #[test]
+    fn a_famous_place_is_found_by_its_names() {
+        let idx = index();
+        for (typed, languages) in [("eiffel tower", &["en"][..]), ("tour eiffel", &["en"]), ("eiffelturm", &["de"])] {
+            let found = idx.search_landmarks(typed.into(), 3, from("US", languages));
+            assert_eq!(found.first().map(|p| (p.name.as_str(), p.called, p.admin1_name.as_str())), Some(("Eiffel Tower", true, "Paris")), "{typed}");
+        }
+        let gallo = &idx.search_landmarks("gallo center".into(), 1, from("US", &["en"]))[0];
+        assert_eq!(gallo.admin1_name, "Region", "a place without a locality says its region");
+    }
+
+    /// What a place is comes with it, as its list says: a town's ranking tells a
+    /// station named after a street from the street by it. A town says nothing.
+    #[test]
+    fn a_famous_place_says_what_it_is() {
+        let idx = index();
+        idx.landmarks1.lock().unwrap().as_ref().unwrap()
+            .execute("UPDATE cities SET category = 'transport,transport:public,transport:station' WHERE geoname_id = 2", [])
+            .unwrap();
+        let hotel = idx.search_landmarks("novotel paris centre eiffel tower".into(), 1, from("US", &["en"]));
+        assert_eq!(hotel.first().map(|p| p.category.as_str()), Some("transport,transport:public,transport:station"));
+        let tower = idx.search_landmarks("eiffel tower".into(), 1, from("US", &["en"]));
+        assert_eq!(tower.first().map(|p| p.category.as_str()), Some(""));
+        assert_eq!(idx.search_ranked("paris".into(), 1, from("US", &["en"])).first().map(|p| p.category.as_str()), Some(""));
+    }
+
+    /// A list already on disk opens without a download; one that is not there
+    /// stays shut, and nothing is asked for.
+    #[test]
+    fn a_list_on_disk_opens_without_a_download() {
+        let dir = std::env::temp_dir().join(format!("pgn_landmarks_open_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let idx = CityIndex::new(dir.to_string_lossy().to_string());
+        let file = Connection::open(idx.tier_path(LANDMARKS_1)).unwrap();
+        write_list(&file, PLACES);
+        drop(file);
+        assert!(!idx.is_landmarks_loaded(1));
+        assert!(idx.open_landmarks(1));
+        assert!(idx.is_landmarks_loaded(1));
+        assert_eq!(idx.search_landmarks("eiffel tower".into(), 1, from("US", &["en"])).first().map(|p| p.name.as_str()), Some("Eiffel Tower"));
+        assert!(!idx.open_landmarks(2), "no file, and no download");
+        assert!(!idx.is_landmarks_loaded(2));
+        assert!(!idx.open_landmarks(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Towns and famous places stay apart: the town search finds no place, the
+    /// place search no town.
+    #[test]
+    fn towns_and_famous_places_stay_apart() {
+        let idx = index();
+        assert!(idx.search_ranked("eiffel tower".into(), 6, from("US", &["en"])).is_empty());
+        let places = idx.search_landmarks("paris".into(), 6, from("US", &["en"]));
+        assert!(places.iter().all(|p| p.geoname_id != 2988507), "{:?}", places.iter().map(|p| &p.name).collect::<Vec<_>>());
+    }
+
+    /// A misspelt famous place is found as a misspelling, and only when asked to be.
+    #[test]
+    fn a_misspelt_famous_place() {
+        let idx = index();
+        let found = idx.search_landmarks("eifel tower".into(), 3, from("US", &["en"]));
+        assert_eq!(found.first().map(|p| (p.name.as_str(), p.called, p.match_rank)), Some(("Eiffel Tower", false, 4)));
+        let mut options = from("US", &["en"]);
+        options.nearly = false;
+        assert!(idx.search_landmarks("eifel tower".into(), 3, options).is_empty());
+    }
+
+    /// A list is downloaded, opened and kept with where it came from, so it is
+    /// rechecked as the town lists are.
+    #[test]
+    fn a_list_is_downloaded_and_kept() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("pgn_landmarks_dl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("source.sqlite");
+        write_list(&Connection::open(&file).unwrap(), PLACES);
+        let body = zstd::encode_all(std::fs::read(&file).unwrap().as_slice(), 3).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/compact-v1/landmarks/landmarks-1.sqlite.zst", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"l1\"\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            }
+        });
+        let store = dir.join("lists");
+        std::fs::create_dir_all(&store).unwrap();
+        let idx = CityIndex::new(store.to_string_lossy().to_string());
+        assert!(!idx.is_landmarks_loaded(1));
+        idx.ensure_landmarks(1, url.clone()).unwrap();
+        assert!(idx.is_landmarks_loaded(1) && !idx.is_landmarks_loaded(2));
+        let meta = CityListMeta::read(&store.join("landmarks-1.sqlite")).unwrap();
+        assert_eq!((meta.source.as_str(), meta.etag.as_deref()), (url.as_str(), Some("\"l1\"")));
+        assert_eq!(idx.search_landmarks("statue of liberty".into(), 1, from("US", &["en"]))[0].name, "Statue of Liberty");
+        assert!(matches!(idx.ensure_landmarks(3, url), Err(MobileError::InvalidInput(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+#[cfg(test)]
+mod parallel_load_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const AREAS: &[u8] = include_bytes!("../tests/data/compact-sample-areas.bin");
+    const PLACES: &[u8] = include_bytes!("../tests/data/compact-sample-places.bin");
+
+    struct Served {
+        base: String,
+        asked: Arc<Mutex<Vec<String>>>,
+        most_at_once: Arc<AtomicUsize>,
+    }
+
+    /// Files by path, with byte ranges, anything else a 404: each request answered
+    /// on a thread of its own after `delay`, logged, and counted while it waits.
+    fn serve(files: HashMap<String, Vec<u8>>, delay: std::time::Duration) -> Served {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let most_at_once = Arc::new(AtomicUsize::new(0));
+        let (files, log, most) = (Arc::new(files), asked.clone(), most_at_once.clone());
+        let now = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let (files, log, most, now) = (files.clone(), log.clone(), most.clone(), now.clone());
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap_or("").to_string();
+                    let range = req.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(|r| r.trim().to_string()));
+                    log.lock().unwrap().push(match &range { Some(r) => format!("{path} {r}"), None => path.clone() });
+                    most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(delay);
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    let (status, body) = match (files.get(&path), range) {
+                        (Some(f), Some(r)) => {
+                            let (a, b) = r.split_once('-').unwrap();
+                            let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+                            ("206 Partial Content", f[a..=b.min(f.len() - 1)].to_vec())
+                        }
+                        (Some(f), None) => ("200 OK", f.clone()),
+                        (None, _) => ("404 Not Found", Vec::new()),
+                    };
+                    let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(&body);
+                });
+            }
+        });
+        Served { base, asked, most_at_once }
+    }
+
+    /// An area file as the CDN has it, zstd'd, with the one address "1 <street>".
+    fn tile(street: &str) -> Vec<u8> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("pgn_par_tile_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE addresses (id INTEGER PRIMARY KEY, text TEXT, house_number TEXT, street TEXT, city TEXT,
+                 state TEXT, postcode TEXT, country TEXT, lat REAL, lng REAL, source TEXT, confidence REAL);
+             CREATE TABLE pois (id INTEGER PRIMARY KEY, name TEXT, lat REAL, lng REAL, city TEXT, state TEXT, country TEXT);
+             CREATE VIRTUAL TABLE addresses_fts USING fts5(text, content='addresses', content_rowid='id');",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO addresses (text, house_number, street, city, state, lat, lng, confidence)
+                      VALUES (?1, '1', ?2, 'Ripon', 'CA', 37.74, -121.12, 1.0)", rusqlite::params![format!("1 {street}"), street]).unwrap();
+        conn.execute_batch("INSERT INTO addresses_fts(addresses_fts) VALUES('rebuild');").unwrap();
+        drop(conn);
+        let raw = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        zstd::encode_all(raw.as_slice(), 3).unwrap()
+    }
+
+    fn geocoder(name: &str, base: &str, tiles: &[&str], pois: &[&str]) -> (TileGeocoder, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pgn_par_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = TileGeocoder::with_base_url(dir.to_string_lossy().to_string(), base.to_string());
+        g.install_manifest(ManifestV3 {
+            version: "4.0".into(),
+            updated_at: "u1".into(),
+            precision: 4,
+            tiles: tiles.iter().map(|t| t.to_string()).collect(),
+            pois: pois.iter().map(|t| t.to_string()).collect(),
+            pois_version: "p1".into(),
+            tiles_version: "t1".into(),
+            addr_version: String::new(),
+            cities_version: String::new(),
+        });
+        (g, dir)
+    }
+
+    const IDS: [&str; 6] = ["9q9y", "9q9v", "9q9z", "9q9w", "9q9x", "9q9t"];
+    const STREETS: [&str; 6] = ["Alder Road", "Birch Road", "Cedar Road", "Dogwood Road", "Elm Road", "Fir Road"];
+
+    /// A town's tiles load side by side, and a tile two callers want at once is
+    /// fetched once: here two searches ask for all six (one of them twice, and one
+    /// id the manifest doesn't hold) at the same moment.
+    #[test]
+    fn tiles_load_side_by_side_and_each_once() {
+        let files = IDS.iter().zip(STREETS).map(|(id, street)| (format!("/tiles/{id}.sqlite.zst"), tile(street))).collect();
+        let served = serve(files, std::time::Duration::from_millis(300));
+        let (g, dir) = geocoder("side", &served.base, &IDS, &[]);
+        let mut wanted: Vec<String> = IDS.iter().map(|s| s.to_string()).collect();
+        wanted.extend(["9q9y".to_string(), "zzzz".to_string()]);
+        let counts: Vec<u32> = std::thread::scope(|s| {
+            let a = s.spawn(|| g.ensure_tiles_loaded_by_ids(wanted.clone()).unwrap());
+            let b = s.spawn(|| g.ensure_tiles_loaded_by_ids(wanted.clone()).unwrap());
+            vec![a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(counts, [6, 6]);
+        let asked = served.asked.lock().unwrap().clone();
+        for id in IDS {
+            assert_eq!(asked.iter().filter(|a| **a == format!("/tiles/{id}.sqlite.zst")).count(), 1, "{id} once: {asked:?}");
+        }
+        assert_eq!(asked.len(), 6, "{asked:?}");
+        assert!(served.most_at_once.load(Ordering::SeqCst) >= 2, "one at a time: {}", served.most_at_once.load(Ordering::SeqCst));
+        for street in STREETS {
+            let rows = g.forward_near(&format!("1 {street}"), 3, None, None);
+            assert_eq!(rows.first().map(|r| r.text.clone()), Some(format!("1 {street}")), "{rows:?}");
+        }
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(".part")), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tile that can't be had is skipped: the others load.
+    #[test]
+    fn a_tile_that_fails_leaves_the_others() {
+        let files = IDS[1..].iter().zip(&STREETS[1..]).map(|(id, street)| (format!("/tiles/{id}.sqlite.zst"), tile(street))).collect();
+        let served = serve(files, std::time::Duration::from_millis(10));
+        let (g, dir) = geocoder("fails", &served.base, &IDS, &[]);
+        assert_eq!(g.ensure_tiles_loaded_by_ids(IDS.iter().map(|s| s.to_string()).collect()).unwrap(), 5);
+        assert!(!dir.join("tile_9q9y.sqlite").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ids the manifest doesn't hold cost nothing.
+    #[test]
+    fn unknown_ids_are_soft_misses() {
+        let served = serve(HashMap::new(), std::time::Duration::from_millis(0));
+        let (g, dir) = geocoder("unknown", &served.base, &IDS, &[]);
+        assert_eq!(g.ensure_tiles_loaded_by_ids(vec!["zzzz".into(), "9q9".into()]).unwrap(), 0);
+        assert!(served.asked.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sha(b: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(b))
+    }
+
+    /// Compact cells side by side: a region's directory is read once for all its
+    /// cells, each cell once, and the tiles are searched as before.
+    #[test]
+    fn compact_cells_load_side_by_side() {
+        let manifest = serde_json::json!({"version": 1, "families": {
+            "areas": {"version": "a1", "path": "compact-v1/areas/", "source_version": "t1",
+                      "regions": {"9q9": {"bytes": AREAS.len(), "sha256": sha(AREAS), "cells": 3}}},
+            "places": {"version": "pl1", "path": "compact-v1/places/", "source_version": "p1",
+                       "regions": {"9q9": {"bytes": PLACES.len(), "sha256": sha(PLACES), "cells": 1}}}}});
+        let files = HashMap::from([
+            ("/compact-v1/manifest-compact-v1.json".to_string(), manifest.to_string().into_bytes()),
+            ("/compact-v1/areas/9q9.bin".to_string(), AREAS.to_vec()),
+            ("/compact-v1/places/9q9.bin".to_string(), PLACES.to_vec()),
+        ]);
+        let served = serve(files, std::time::Duration::from_millis(100));
+        let (g, dir) = geocoder("compact", &served.base, &["9q9y", "9q9yb", "9q9z"], &["9q9y"]);
+        g.set_compact_files(true);
+        assert_eq!(g.ensure_tiles_loaded_by_ids(vec!["9q9y".into(), "9q9yb".into(), "9q9z".into()]).unwrap(), 3);
+        let asked = served.asked.lock().unwrap().clone();
+        assert_eq!(asked.iter().filter(|a| a.starts_with("/compact-v1/manifest")).count(), 1, "{asked:?}");
+        assert_eq!(asked.iter().filter(|a| a.starts_with("/compact-v1/areas/9q9.bin 0-")).count(), 1, "one directory read: {asked:?}");
+        assert_eq!(asked.iter().filter(|a| a.starts_with("/compact-v1/areas/9q9.bin ")).count(), 4, "and a cell each: {asked:?}");
+        assert_eq!(asked.iter().filter(|a| a.starts_with("/compact-v1/places/9q9.bin ")).count(), 2, "{asked:?}");
+        assert!(!asked.iter().any(|a| a.starts_with("/tiles/") || a.starts_with("/pois/")), "{asked:?}");
+        let rows = g.forward_near("1220 canal drive", 5, Some(37.7417), Some(-121.1244));
+        assert_eq!(rows.first().map(|r| r.text.clone()), Some("1220 Canal Drive".to_string()), "{rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The compact sample's packs as the CDN serves them.
+    fn sample_files() -> HashMap<String, Vec<u8>> {
+        let manifest = serde_json::json!({"version": 1, "families": {
+            "areas": {"version": "a1", "path": "compact-v1/areas/", "source_version": "t1",
+                      "regions": {"9q9": {"bytes": AREAS.len(), "sha256": sha(AREAS), "cells": 3}}},
+            "places": {"version": "pl1", "path": "compact-v1/places/", "source_version": "p1",
+                       "regions": {"9q9": {"bytes": PLACES.len(), "sha256": sha(PLACES), "cells": 1}}}}});
+        HashMap::from([
+            ("/compact-v1/manifest-compact-v1.json".to_string(), manifest.to_string().into_bytes()),
+            ("/compact-v1/areas/9q9.bin".to_string(), AREAS.to_vec()),
+            ("/compact-v1/places/9q9.bin".to_string(), PLACES.to_vec()),
+        ])
+    }
+
+    /// The sample pack's cell for 9q9y.
+    fn cell_9q9y(pack: &[u8]) -> crate::compact::Entry {
+        crate::compact::parse_directory(pack).unwrap().into_iter().find(|e| e.cell == "9q9y").unwrap()
+    }
+
+    /// A point in 9q9y.
+    const RIPON: (f64, f64) = (37.7417, -121.1244);
+
+    /// On mobile data the area on the map loads only when it costs little
+    /// (ensure_tile_for_coords_loaded_within): a cell over the limit is not
+    /// fetched, nor its file, which is larger still. Within it, both parts load.
+    #[test]
+    fn a_cell_over_the_limit_is_left_and_its_file_not_asked_for() {
+        let served = serve(sample_files(), std::time::Duration::ZERO);
+        let (g, dir) = geocoder("cap_cell", &served.base, &["9q9y"], &["9q9y"]);
+        g.set_compact_files(true);
+        let (area, places) = (cell_9q9y(AREAS), cell_9q9y(PLACES));
+        let (lat, lng) = RIPON;
+        assert!(!g.ensure_tile_for_coords_loaded_within(lat, lng, area.length - 1).unwrap());
+        let asked = served.asked.lock().unwrap().clone();
+        let cell = format!("/compact-v1/areas/9q9.bin {}-{}", area.offset, area.offset + u64::from(area.length) - 1);
+        assert!(!asked.contains(&cell), "{asked:?}");
+        assert!(!asked.iter().any(|a| a.starts_with("/tiles/") || a.starts_with("/pois/")), "{asked:?}");
+        assert!(g.forward_near("1220 canal drive", 5, Some(lat), Some(lng)).is_empty());
+
+        assert!(g.ensure_tile_for_coords_loaded_within(lat, lng, area.length.max(places.length)).unwrap());
+        let rows = g.forward_near("1220 canal drive", 5, Some(lat), Some(lng));
+        assert_eq!(rows.first().map(|r| r.text.clone()), Some("1220 Canal Drive".to_string()), "{rows:?}");
+        assert!(g.loaded_pois.lock().unwrap().contains_key("9q9y"));
+        let asked = served.asked.lock().unwrap().clone();
+        assert!(asked.contains(&cell), "{asked:?}");
+        assert!(!asked.iter().any(|a| a.starts_with("/tiles/") || a.starts_with("/pois/")), "{asked:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cells the name index names, on mobile data (ensure_tiles_loaded_by_ids_within):
+    /// one over the limit is neither loaded nor counted, and its file is not asked for;
+    /// within it, it loads. An id the manifest lacks is a soft miss.
+    #[test]
+    fn named_cells_over_the_limit_are_left() {
+        let served = serve(sample_files(), std::time::Duration::ZERO);
+        let (g, dir) = geocoder("cap_ids", &served.base, &["9q9y"], &["9q9y"]);
+        g.set_compact_files(true);
+        let (area, places) = (cell_9q9y(AREAS), cell_9q9y(PLACES));
+        assert_eq!(g.ensure_tiles_loaded_by_ids_within(vec!["9q9y".into()], area.length - 1).unwrap(), 0);
+        assert!(!g.loaded_tiles.lock().unwrap().contains_key("9q9y"));
+        let asked = served.asked.lock().unwrap().clone();
+        assert!(!asked.iter().any(|a| a.starts_with("/tiles/") || a.starts_with("/pois/")), "{asked:?}");
+
+        let both = area.length.max(places.length);
+        assert_eq!(g.ensure_tiles_loaded_by_ids_within(vec!["9q9y".into(), "zzzz".into()], both).unwrap(), 1);
+        let (lat, lng) = RIPON;
+        let rows = g.forward_near("1220 canal drive", 5, Some(lat), Some(lng));
+        assert_eq!(rows.first().map(|r| r.text.clone()), Some("1220 Canal Drive".to_string()), "{rows:?}");
+        assert!(g.loaded_pois.lock().unwrap().contains_key("9q9y"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the address part already here, a places part over the limit is left,
+    /// and the area is searched without it.
+    #[test]
+    fn a_places_part_over_the_limit_is_left() {
+        let served = serve(sample_files(), std::time::Duration::ZERO);
+        let (g, dir) = geocoder("cap_places", &served.base, &["9q9y"], &["9q9y"]);
+        g.set_compact_files(true);
+        g.download_tile("9q9y", crate::location::get_shared_runtime()).unwrap();
+        let places = cell_9q9y(PLACES);
+        let before = served.asked.lock().unwrap().len();
+        let (lat, lng) = RIPON;
+        assert!(g.ensure_tile_for_coords_loaded_within(lat, lng, places.length - 1).unwrap());
+        assert!(g.loaded_tiles.lock().unwrap().contains_key("9q9y"));
+        assert!(!g.loaded_pois.lock().unwrap().contains_key("9q9y"));
+        let asked = served.asked.lock().unwrap()[before..].to_vec();
+        let cell = format!("/compact-v1/places/9q9.bin {}-{}", places.offset, places.offset + u64::from(places.length) - 1);
+        assert!(!asked.contains(&cell) && !asked.iter().any(|a| a.starts_with("/pois/")), "{asked:?}");
+        let rows = g.forward_near("1220 canal drive", 5, Some(lat), Some(lng));
+        assert_eq!(rows.first().map(|r| r.text.clone()), Some("1220 Canal Drive".to_string()), "{rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One file, for any path, sent in two chunks without its length.
+    fn serve_chunked(body: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = vec![0u8; 8192];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                for part in body.chunks(body.len() / 2 + 1) {
+                    let _ = write!(s, "{:x}\r\n", part.len());
+                    let _ = s.write_all(part);
+                    let _ = write!(s, "\r\n");
+                }
+                let _ = write!(s, "0\r\n\r\n");
+            }
+        });
+        base
+    }
+
+    /// A file over the limit is not downloaded, and not asked for again: by its
+    /// length when the CDN gives it, and as it arrives when it doesn't.
+    #[test]
+    fn a_file_over_the_limit_is_not_downloaded() {
+        let file = tile("Alder Road");
+        let n = file.len() as u32;
+        let (lat, lng) = RIPON;
+        let served = serve(HashMap::from([("/tiles/9q9y.sqlite.zst".to_string(), file.clone())]), std::time::Duration::ZERO);
+        let (g, dir) = geocoder("cap_file", &served.base, &["9q9y"], &[]);
+        assert!(!g.ensure_tile_for_coords_loaded_within(lat, lng, n - 1).unwrap());
+        assert!(!dir.join("tile_9q9y.sqlite").exists());
+        assert_eq!(served.asked.lock().unwrap().len(), 1, "once, not three times");
+        assert!(g.ensure_tile_for_coords_loaded_within(lat, lng, n).unwrap());
+        let rows = g.forward_near("1 alder road", 3, None, None);
+        assert_eq!(rows.first().map(|r| r.text.clone()), Some("1 Alder Road".to_string()), "{rows:?}");
+
+        let chunked = serve_chunked(file);
+        let (h, dir2) = geocoder("cap_chunked", &chunked, &["9q9y"], &[]);
+        assert!(!h.ensure_tile_for_coords_loaded_within(lat, lng, n - 1).unwrap());
+        assert!(!dir2.join("tile_9q9y.sqlite").exists());
+        assert!(h.ensure_tile_for_coords_loaded_within(lat, lng, n).unwrap());
+        let rows = h.forward_near("1 alder road", 3, None, None);
+        assert_eq!(rows.first().map(|r| r.text.clone()), Some("1 Alder Road".to_string()), "{rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+}
+
+#[cfg(test)]
+mod tile_search_flow_tests {
+    use super::*;
+
+    type Address<'a> = (&'a str, f64, f64, &'a str, &'a str);
+    type Place<'a> = (&'a str, f64, f64, &'a str, &'a str);
+
+    /// A combined tile as the published files are (with their full-text indexes,
+    /// or without, as an old generation was): addresses (text, lat, lng, city,
+    /// postcode) and places (name, lat, lng, city, postcode).
+    fn tile(dir: &std::path::Path, id: &str, addresses: &[Address], places: &[Place], indexed: bool) -> String {
+        let path = dir.join(format!("tile_{id}.sqlite"));
+        let _ = std::fs::remove_file(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE addresses (id INTEGER PRIMARY KEY, text TEXT NOT NULL, house_number TEXT, street TEXT, city TEXT,
+                 state TEXT, postcode TEXT, country TEXT, lat REAL NOT NULL, lng REAL NOT NULL, source TEXT NOT NULL, confidence REAL);
+             CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT);",
+        )
+        .unwrap();
+        if indexed {
+            conn.execute_batch(
+                "CREATE TABLE pois (id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT, city TEXT, state TEXT, country TEXT,
+                     lat REAL NOT NULL, lng REAL NOT NULL, source TEXT, housenumber TEXT, street TEXT, postcode TEXT);",
+            )
+            .unwrap();
+        } else {
+            // The oldest places table: no category, no street, no postcode.
+            conn.execute_batch("CREATE TABLE pois (id INTEGER PRIMARY KEY, name TEXT, lat REAL, lng REAL, city TEXT, state TEXT, country TEXT);").unwrap();
+        }
+        for (text, lat, lng, city, postcode) in addresses {
+            conn.execute("INSERT INTO addresses (text, city, postcode, lat, lng, source) VALUES (?1, ?2, ?3, ?4, ?5, 'oa')",
+                rusqlite::params![text, city, postcode, lat, lng]).unwrap();
+        }
+        for (name, lat, lng, city, postcode) in places {
+            if indexed {
+                conn.execute("INSERT INTO pois (name, city, postcode, lat, lng) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![name, city, postcode, lat, lng]).unwrap();
+            } else {
+                conn.execute("INSERT INTO pois (name, city, lat, lng) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![name, city, lat, lng]).unwrap();
+            }
+        }
+        if indexed {
+            conn.execute_batch(
+                "CREATE VIRTUAL TABLE addresses_fts USING fts5(text, street, city, content='addresses', content_rowid='id');
+                 INSERT INTO addresses_fts(addresses_fts) VALUES('rebuild');
+                 CREATE VIRTUAL TABLE pois_fts USING fts5(name, category, city, content='pois', content_rowid='id');
+                 INSERT INTO pois_fts(pois_fts) VALUES('rebuild');",
+            )
+            .unwrap();
+        }
+        path.to_string_lossy().to_string()
+    }
+
+    fn geocoder(name: &str) -> (TileGeocoder, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pgn_flow_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (TileGeocoder::with_base_url(dir.to_string_lossy().to_string(), "http://127.0.0.1:9".into()), dir)
+    }
+
+    const ADDRESSES: &[Address<'static>] = &[
+        ("121 North LaSalle Street", 41.8839, -87.6322, "Chicago", "60602"),
+        ("1212 North LaSalle Drive", 41.9035, -87.6330, "Chicago", "60610"),
+        ("200 East Colfax Avenue", 39.7392, -104.9849, "Denver", "80203"),
+        ("20000 East Colfax Avenue", 39.7400, -104.7500, "Aurora", "80011"),
+        ("1221 SW 4th Avenue", 45.5149, -122.6791, "Portland", "97204"),
+        ("43 Friedrichstraße", 52.5072, 13.3907, "Berlin", "10117"),
+        ("1315 10th Street", 38.5767, -121.4936, "Sacramento", "95814"),
+        ("1 Market Street", 37.7936, -122.3941, "San Francisco", "94105"),
+        ("1150 Market Street", 37.7790, -122.4140, "San Francisco", "94102"),
+        // A typo in the data, as Sacramento's addresses have.
+        ("77 Stret Lane", 38.5800, -121.4900, "Sacramento", "95814"),
+        ("600 4th Avenue", 47.6036, -122.3301, "Seattle", "98104"),
+    ];
+    const PLACES: &[Place<'static>] = &[
+        ("Street Food Market 1 Llc", 37.7800, -122.4100, "San Francisco", "94103"),
+        ("Starbucks", 37.6600, -120.9900, "Modesto", "95354"),
+        ("Starbucks", 38.5800, -121.4900, "Sacramento", "95814"),
+        ("Pink's Hot Dogs", 34.0838, -118.3445, "Los Angeles", "90046"),
+    ];
+
+    fn first(rows: &[GeocodingResult]) -> Option<String> {
+        rows.first().map(|r| r.text.clone())
+    }
+
+    /// The forms an address is written in, the whole house number, a postcode and
+    /// a typo: the misses of the 74 searches compared with the server.
+    #[test]
+    fn what_was_typed_finds_the_row_it_means() {
+        let (g, dir) = geocoder("forms");
+        let path = tile(&dir, "9q9y", ADDRESSES, PLACES, true);
+        g.load_tile_from_disk("9q9y", &path).unwrap();
+        let focus = (Some(37.66), Some(-120.99));
+        for (q, want) in [
+            ("121 n lasalle st", "121 North LaSalle Street"),
+            ("121 north lasalle street", "121 North LaSalle Street"),
+            ("121 lasalle", "121 North LaSalle Street"),
+            ("200 e colfax ave", "200 East Colfax Avenue"),
+            ("1221 southwest 4th avenue", "1221 SW 4th Avenue"),
+            ("friedrichstrasse 43", "43 Friedrichstraße"),
+            ("1315 10TH ST.", "1315 10th Street"),
+            ("1315 tenth street", "1315 10th Street"),
+            ("1 market st", "1 Market Street"),
+            ("pinks", "Pink's Hot Dogs, Los Angeles"),
+            ("200 e colefax ave", "200 East Colfax Avenue"),
+            ("1315 10th stret", "1315 10th Street"),
+            ("600 forth ave", "600 4th Avenue"),
+            ("1600 pensylvania", ""),
+        ] {
+            let rows = g.forward_near(q, 10, focus.0, focus.1);
+            if want.is_empty() {
+                assert!(rows.is_empty(), "{q}: {rows:?}");
+            } else {
+                assert_eq!(first(&rows).as_deref(), Some(want), "{q}: {:?}", rows.iter().map(|r| &r.text).collect::<Vec<_>>());
+            }
+        }
+        for (q, not) in [("121 lasalle", "1212 "), ("200 e colfax ave", "20000 ")] {
+            let rows = g.forward_near(q, 10, focus.0, focus.1);
+            assert!(rows.iter().all(|r| !r.text.starts_with(not)), "a house number is whole: {q}: {rows:?}");
+        }
+        let rows = g.forward_near("starbucks 95354", 10, focus.0, focus.1);
+        assert_eq!(rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Starbucks, Modesto"]);
+        let rows = g.forward_near("starbuks", 10, focus.0, focus.1);
+        assert_eq!(first(&rows).as_deref(), Some("Starbucks, Modesto"), "nearest first");
+        // The postcode, not the focus, says where: from Sacramento, at one row a tile.
+        let rows = g.forward_near("starbucks 95354", 1, Some(38.58), Some(-121.49));
+        assert_eq!(rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Starbucks, Modesto"]);
+        let rows = g.forward_near("1315 10th st 95814", 1, Some(37.66), Some(-120.99));
+        assert_eq!(first(&rows).as_deref(), Some("1315 10th Street"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Words that name a street mean the street: its places and addresses come
+    /// before a place named after it nearer the focus.
+    #[test]
+    fn words_that_name_a_street_mean_the_street() {
+        let (g, dir) = geocoder("street");
+        // Each in the tile of its cell, where a place's street is looked up.
+        let west = tile(&dir, "u09w", &[("103 Avenue des Champs-Élysées", 48.8711, 2.3007, "Paris", "75008")],
+            &[("Champs-Élysées - Bassano", 48.8712, 2.3008, "Paris", "75008")], true);
+        let centre = tile(&dir, "u09t", &[("86 Boulevard de Sébastopol", 48.8651, 2.3517, "Paris", "75003")],
+            &[("Clinique des Champs Elysées", 48.8650, 2.3516, "Paris", "75003")], true);
+        let sacramento = tile(&dir, "9qce", &[
+            ("1000 10th Street", 38.5790, -121.4950, "Sacramento", "95814"),
+            ("1000 I Street", 38.5801, -121.4931, "Sacramento", "95814"),
+        ], &[("10th Street Entrance", 38.5800, -121.4930, "Sacramento", "95814")], true);
+        g.load_tile_from_disk("u09w", &west).unwrap();
+        g.load_tile_from_disk("u09t", &centre).unwrap();
+        g.load_tile_from_disk("9qce", &sacramento).unwrap();
+        let rows = g.forward_near("champs elysees", 10, Some(48.8566), Some(2.3522));
+        assert!(rows.len() >= 3 && rows[..2].iter().all(|r| r.text.contains("Champs-Élysées")), "{:?}", rows.iter().map(|r| &r.text).collect::<Vec<_>>());
+        let rows = g.forward_near("10th st", 10, Some(38.5816), Some(-121.4944));
+        assert_eq!(rows.first().map(|r| r.text.as_str()), Some("1000 10th Street"), "{:?}", rows.iter().map(|r| &r.text).collect::<Vec<_>>());
+        let rows = g.forward_near("clinique", 10, Some(48.8566), Some(2.3522));
+        assert_eq!(rows.first().map(|r| r.text.as_str()), Some("Clinique des Champs Elysées, Paris"), "a name is still a name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A typo is read as the likeliest word alone: "cosco" finds the Costcos, not
+    /// also a café called Coco nearer by.
+    #[test]
+    fn a_typo_is_read_as_its_likeliest_word() {
+        let (g, dir) = geocoder("likeliest");
+        let path = tile(&dir, "9qce", &[], &[
+            ("Costco", 38.5950, -121.4300, "Sacramento", "95815"),
+            ("Costco Gasoline", 38.5955, -121.4305, "Sacramento", "95815"),
+            ("Coco Moka Cafe", 38.5805, -121.5020, "Sacramento", "95814"),
+            ("Cosmo Salon", 38.5810, -121.4950, "Sacramento", "95814"),
+        ], true);
+        g.load_tile_from_disk("9qce", &path).unwrap();
+        let rows = g.forward_near("cosco", 10, Some(38.5816), Some(-121.4944));
+        let mut names: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Costco Gasoline, Sacramento", "Costco, Sacramento"]);
+        // When the likeliest finds nothing with the other words, the others.
+        let rows = g.forward_near("cosco moka", 10, Some(38.5816), Some(-121.4944));
+        assert_eq!(rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Coco Moka Cafe, Sacramento"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A town's search reads its own cells: a typo is corrected there although a
+    /// tile elsewhere holds the word as typed.
+    #[test]
+    fn a_search_in_cells_reads_only_them() {
+        let (g, dir) = geocoder("scope");
+        let elsewhere = tile(&dir, "dr5r", &[], &[("Starbuks Coffee", 40.75, -73.98, "New York", "10001")], true);
+        let here = tile(&dir, "9q9y", &[], &[("Starbucks", 37.66, -120.99, "Modesto", "95354")], true);
+        g.load_tile_from_disk("dr5r", &elsewhere).unwrap();
+        g.load_tile_from_disk("9q9y", &here).unwrap();
+        let all = g.forward_near("starbuks", 10, None, None);
+        assert_eq!(all.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Starbuks Coffee, New York"]);
+        let mine = g.forward_near_in("starbuks".into(), 10, None, None, vec!["9q9yb".into()]);
+        assert_eq!(mine.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Starbucks, Modesto"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tile of the oldest generation, whose places table cannot take the
+    /// full-text index, is searched with like, by the same rules.
+    #[test]
+    fn a_tile_without_the_index_is_searched_alike() {
+        let (g, dir) = geocoder("like");
+        let path = tile(&dir, "9q9y", ADDRESSES, PLACES, false);
+        g.load_tile_from_disk("9q9y", &path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        assert!(!crate::tile_search::has_table(&conn, "addresses_fts"), "the index could not be built");
+        for (q, want) in [
+            ("121 n lasalle st", "121 North LaSalle Street"),
+            ("200 e colfax ave", "200 East Colfax Avenue"),
+            ("friedrichstrasse 43", "43 Friedrichstraße"),
+            ("1315 10TH ST.", "1315 10th Street"),
+            ("pinks", "Pink's Hot Dogs, Los Angeles"),
+        ] {
+            let rows = g.forward_near(q, 10, Some(37.66), Some(-120.99));
+            assert_eq!(first(&rows).as_deref(), Some(want), "{q}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod name_index_wiring_tests {
+    use super::*;
+
+    fn fixture() -> (std::path::PathBuf, String, Vec<String>) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/name-index");
+        let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest-names-v1.json")).unwrap()).unwrap();
+        let cells: Vec<String> = serde_json::from_str(&std::fs::read_to_string(dir.join("cells.json")).unwrap()).unwrap();
+        (dir, m["version"].as_str().unwrap().to_string(), cells)
+    }
+
+    fn reader(dir: std::path::PathBuf, version: String) -> impl FnMut(crate::name_index::Read) -> Result<Arc<Vec<u8>>, String> {
+        move |read| {
+            let (pack, start, len) = match read {
+                crate::name_index::Read::Header(p) => (p, 0usize, crate::name_index::HEADER_BYTES),
+                crate::name_index::Read::Chunk(p, o, l) => (p, o as usize, l as usize),
+            };
+            let bytes = std::fs::read(dir.join(&version).join(format!("{pack:02x}.bin"))).map_err(|e| e.to_string())?;
+            bytes.get(start..start + len).map(|b| Arc::new(b.to_vec())).ok_or_else(|| "short".to_string())
+        }
+    }
+
+    /// The name index's test fixture, read through `names_for`: only an index
+    /// built from the tiles this geocoder has (tiles_version "t1"), in format 1, is read.
+    #[test]
+    fn the_index_is_read_only_when_built_from_these_tiles() {
+        let (dir, version, cells) = fixture();
+        let manifest = NamesManifest { format: 1, version: version.clone(), tiles_version: "t1".into(), path: format!("names-v1/{version}/") };
+        let sf = Some((37.7749, -122.4194));
+        let q = |m: &NamesManifest, tiles: &str| names_for("zuni cafe", sf, Some("US"), 3, m, tiles, &cells, reader(dir.clone(), version.clone()));
+        assert_eq!(q(&manifest, "t1"), ["9q8yy", "c20f"]);
+        assert!(q(&manifest, "t2").is_empty(), "built from other tiles");
+        assert!(q(&NamesManifest { format: 2, ..manifest.clone() }, "t1").is_empty(), "another format");
+        assert!(q(&NamesManifest { tiles_version: String::new(), ..manifest.clone() }, "").is_empty(), "no version said");
+        let ten = names_for("10001", Some((37.64, -121.0)), Some("US"), 3, &manifest, "t1", &cells, reader(dir.clone(), version.clone()));
+        assert_eq!(ten, ["dr5ru", "9g3q", "u0dx"], "the home country's postcode first");
+    }
+
+    /// The fixture served as the CDN serves the index: the manifest once, a pack's header
+    /// and directory once a version, then a chunk a key; the cells the rule's reader said.
+    #[test]
+    fn the_index_is_read_over_http_as_published() {
+        let (dir, version, cells) = fixture();
+        let mut files = HashMap::new();
+        files.insert(format!("/{}", crate::name_index::MANIFEST), std::fs::read(dir.join("manifest-names-v1.json")).unwrap());
+        for f in std::fs::read_dir(dir.join(&version)).unwrap() {
+            let f = f.unwrap();
+            files.insert(format!("/names-v1/{version}/{}", f.file_name().to_string_lossy()), std::fs::read(f.path()).unwrap());
+        }
+        let (base, asked) = super::compact_download_tests::serve(files);
+        let home = std::env::temp_dir().join(format!("pgn_names_http_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let g = TileGeocoder::with_base_url(home.to_string_lossy().to_string(), base);
+        g.install_manifest(ManifestV3 {
+            version: "4.0".into(),
+            updated_at: "u1".into(),
+            precision: 4,
+            tiles: cells.clone(),
+            pois: Vec::new(),
+            pois_version: "p1".into(),
+            tiles_version: "t1".into(),
+            addr_version: String::new(),
+            cities_version: String::new(),
+        });
+        g.set_name_index(true);
+        let sf = (Some(37.7749), Some(-122.4194));
+        assert_eq!(g.name_index_cells("Zuni Café".into(), sf.0, sf.1, Some("US".into()), 3), ["9q8yy", "c20f"]);
+        assert_eq!(g.name_index_cells("zuni cafe".into(), sf.0, sf.1, Some("US".into()), 1), ["9q8yy"]);
+        assert_eq!(g.name_index_cells("1 infinite loop".into(), sf.0, sf.1, None, 3), ["9q9hr"]);
+        assert!(g.name_index_cells("nowhere at all".into(), sf.0, sf.1, None, 3).is_empty());
+        let asked = asked.lock().unwrap().clone();
+        let manifests = asked.iter().filter(|a| a.contains("manifest-names-v1")).count();
+        assert_eq!(manifests, 1, "{asked:?}");
+        let (pack, _) = {
+            let (chunk, fp) = crate::name_index::place("zuni cafe");
+            (chunk >> 10, fp)
+        };
+        let header = format!("/names-v1/{version}/{pack:02x}.bin 0-{}", crate::name_index::HEADER_BYTES - 1);
+        assert_eq!(asked.iter().filter(|a| **a == header).count(), 1, "the header read once: {asked:?}");
+        assert!(asked.iter().all(|a| a.contains("manifest-names-v1") || a.contains(" ")), "only ranges of packs: {asked:?}");
+        g.set_name_index(false);
+        assert!(g.name_index_cells("zuni cafe".into(), sf.0, sf.1, None, 3).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_index_is_off_until_turned_on() {
+        let dir = std::env::temp_dir().join(format!("pgn_names_off_{}", std::process::id()));
+        let g = TileGeocoder::new(dir.to_string_lossy().to_string());
+        assert!(!g.names.lock().unwrap().enabled, "off in a new geocoder");
+        assert!(g.name_index_cells("zuni cafe".into(), None, None, Some("US".into()), 3).is_empty());
+        g.set_name_index(true);
+        assert!(g.names.lock().unwrap().enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod postcode_area_tests {
+    use super::*;
+
+    /// "94133" alone: the middle of its addresses, in the town most of them are in.
+    #[test]
+    fn a_postcode_alone_is_placed_at_its_addresses() {
+        let dir = std::env::temp_dir().join(format!("pgn_postcode_{}", std::process::id()));
+        let g = TileGeocoder::new(dir.to_string_lossy().to_string());
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE addresses (id INTEGER PRIMARY KEY, text TEXT, city TEXT, state TEXT, postcode TEXT, country TEXT, lat REAL, lng REAL);
+             INSERT INTO addresses (text, city, state, postcode, country, lat, lng) VALUES
+               ('311 Union Street', 'San Francisco', 'CA', '94133', 'USA', 37.80, -122.41),
+               ('1 Telegraph Hill', 'San Francisco', 'CA', '94133', 'USA', 37.81, -122.40),
+               ('9 Elsewhere', 'Daly City', 'CA', '94133', 'USA', 37.70, -122.47),
+               ('1 Downing', 'London', '', 'SW1A 2AA', 'GBR', 51.50, -0.13);",
+        )
+        .unwrap();
+        g.loaded_tiles.lock().unwrap().insert("9q8zn".into(), (conn, 1));
+        let r = g.postcode_area("94133".into(), vec!["9q8zn".into(), "absent".into()]).unwrap();
+        assert_eq!((r.text.as_str(), r.result_type.as_str(), r.city.as_deref(), r.state.as_deref()), ("94133", "postcode", Some("San Francisco"), Some("CA")));
+        assert_eq!(r.postcode, None, "the locality line must not repeat it");
+        assert!((r.lat - 37.805).abs() < 1e-9 && (r.lng + 122.405).abs() < 1e-9, "{r:?}");
+        let uk = g.postcode_area("sw1a2aa".into(), vec!["9q8zn".into()]).unwrap();
+        assert_eq!((uk.text.as_str(), uk.city.as_deref(), uk.country.as_deref()), ("SW1A 2AA", Some("London"), Some("GBR")));
+        assert!(g.postcode_area("10001".into(), vec!["9q8zn".into()]).is_none());
+        assert!(g.postcode_area(" - ".into(), vec!["9q8zn".into()]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

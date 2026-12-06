@@ -151,7 +151,7 @@ pub fn geocode_blind_tokens(count: u32) -> GeocodeBlindResult {
 
         // Infallible for a fixed 32-byte input: `blind` only errors on an empty
         // or > u16::max input (RFC 9497).
-        let blind = VoprfClient::<Cs>::blind(&nonce, &mut rng)
+        let blind = VoprfClient::<Cs>::blind(&nonce, &mut crate::os_rng::OsRng010)
             .expect("blinding a fixed 32-byte nonce is infallible");
 
         blinded.push(B64.encode(blind.message.serialize()));
@@ -271,18 +271,33 @@ mod tests {
         server: &VoprfServer<Cs>,
         blinded: &[String],
     ) -> (Vec<String>, Vec<String>, String) {
-        let mut rng = OsRng;
         let mut evaluated = Vec::with_capacity(blinded.len());
         let mut proofs = Vec::with_capacity(blinded.len());
         for b in blinded {
             let raw = B64.decode(b.as_bytes()).unwrap();
             let element = BlindedElement::<Cs>::deserialize(&raw).unwrap();
-            let out = server.blind_evaluate(&mut rng, &element);
+            let out = server.blind_evaluate(&mut crate::os_rng::OsRng010, &element);
             evaluated.push(B64.encode(out.message.serialize()));
             proofs.push(B64.encode(out.proof.serialize()));
         }
         let pk = B64.encode(<Cs as Group>::serialize_elem(server.get_public_key()));
         (evaluated, proofs, pk)
+    }
+
+    /// The server key and a token output for a fixed seed and nonce, as voprf 0.5
+    /// on curve25519-dalek 4 computed them before the move to sid-voprf 0.6 on
+    /// curve25519-dalek 5. Tokens issued before and after must stay identical.
+    #[test]
+    fn key_and_output_are_unchanged_by_the_voprf_move() {
+        let server = test_server(&[42u8; 32]);
+        assert_eq!(
+            hex::encode(<Cs as Group>::serialize_elem(server.get_public_key())),
+            "3270c6bb3899a5bc8c0919c77870c65256d0c35ddb6a0b5b5dd856d8ab4a210c"
+        );
+        assert_eq!(
+            hex::encode(server.evaluate(&[7u8; 32]).unwrap()),
+            "c7e92459eb26877886c9fd33c36b51868e88ca2a7ec4eb4dc04450b9938c46b24c77cfd23e9dbfd7b4953794bda21dd709901995de1285bdec55340979b80fc6"
+        );
     }
 
     /// (1) Full interop round-trip: blind → server BlindEvaluate → finalize →

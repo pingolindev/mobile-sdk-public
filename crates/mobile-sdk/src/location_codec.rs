@@ -20,7 +20,7 @@
 //!
 //! # Why
 //!
-//! The legacy plaintext is `serde_json::to_string(&location)`: a ~170-230
+//! The legacy plaintext is `serde_json::to_string(&location)`, a ~170-230
 //! byte JSON document for nine small numeric fields, where the field names are
 //! ~40% of the bytes and every f64 is spelled out in decimal. The packed form is
 //! 18-35 bytes. This module touches only the plaintext bytes, never a key, a
@@ -43,6 +43,7 @@
 //!               accuracy  f32 LE (4)   if FLAG_ACCURACY
 //!               battery   u8     (1)   if FLAG_BATTERY
 //!               is_charging carries NO payload: its value is FLAG_IS_CHARGING_VALUE
+//!               zone_locked carries NO payload: it is FLAG_ZONE_LOCKED itself
 //! ```
 //!
 //! Minimum 18 bytes (no optionals), maximum 35 bytes (all present).
@@ -59,8 +60,8 @@
 //! * **timestamp as a plain i64 LE.** A varint would save 2 bytes and buy a
 //!   cross-language parity risk for no real gain.
 //! * **altitude/speed/heading/accuracy as f32.** ~7 significant decimal digits,
-//!   which is far beyond what any of these sensors resolve, and, unlike a
-//!   per-field fixed-point scheme, needs no range cap, no saturation rule and no
+//!   which is far beyond what any of these sensors resolve, and (unlike a
+//!   per-field fixed-point scheme) needs no range cap, no saturation rule and no
 //!   unit negotiation between Rust and JavaScript. `as f32` in Rust and
 //!   `DataView.setFloat32` in JS are both IEEE-754 round-to-nearest-even, so they
 //!   agree bit for bit.
@@ -106,9 +107,33 @@ const FLAG_ACCURACY: u8 = 0b0000_1000;
 const FLAG_BATTERY: u8 = 0b0001_0000;
 const FLAG_IS_CHARGING: u8 = 0b0010_0000;
 const FLAG_IS_CHARGING_VALUE: u8 = 0b0100_0000;
-/// Must be zero. Reserved so a future version can extend the bitmap without a
-/// silent misparse by a decoder that predates the extension.
-const FLAG_RESERVED: u8 = 0b1000_0000;
+/// The sender moved this fix to the center of one of its privacy zones
+/// (`Location::zone_locked`). It was the reserved bit, which every decoder before
+/// it rejects, so nothing writes it until `ZONE_LOCKED_WRITE_ENABLED`. No payload
+/// byte: a marked fix is exactly as long as the same fix unmarked, so the length
+/// the server sees says nothing about zones. This was the last free bit; a
+/// further extension takes a new magic (0xB2).
+const FLAG_ZONE_LOCKED: u8 = 0b1000_0000;
+
+/// Whether a fix's zone mark is written. Off until every app that reads locations
+/// decodes `FLAG_ZONE_LOCKED`: a decoder from before it rejects the whole payload,
+/// so writing the mark early would make that person's fixes unreadable to those
+/// apps for as long as they are in a zone. The apps that read it ship first; this
+/// turns on in a later release. While off, `as_written` drops the mark before
+/// either encoder sees it, and the bytes are those of the same fix unmarked.
+pub(crate) const ZONE_LOCKED_WRITE_ENABLED: bool = false;
+
+/// The fix as it may be written now: without its zone mark while
+/// `ZONE_LOCKED_WRITE_ENABLED` is off.
+pub(crate) fn as_written(location: &Location) -> std::borrow::Cow<'_, Location> {
+    if !ZONE_LOCKED_WRITE_ENABLED && location.zone_locked.is_some() {
+        let mut unmarked = location.clone();
+        unmarked.zone_locked = None;
+        std::borrow::Cow::Owned(unmarked)
+    } else {
+        std::borrow::Cow::Borrowed(location)
+    }
+}
 
 /// Write the packed form. This is the only encoder used on the write path once
 /// `PACKED_LOCATION_WRITE_ENABLED` is set in `crypto.rs`.
@@ -152,6 +177,11 @@ pub(crate) fn encode_location(location: &Location) -> Result<Vec<u8>, MobileErro
             flags |= FLAG_IS_CHARGING_VALUE;
         }
     }
+    // Only `Some(true)` is a mark; `Some(false)` is written as no mark and reads
+    // back as `None`.
+    if location.zone_locked == Some(true) {
+        flags |= FLAG_ZONE_LOCKED;
+    }
 
     let mut out = Vec::with_capacity(MAX_PACKED_LEN);
     out.push(PACKED_MAGIC_V1);
@@ -185,9 +215,6 @@ fn decode_packed_v1(bytes: &[u8]) -> Result<Location, MobileError> {
         return Err(malformed("packed location shorter than its fixed header"));
     }
     let flags = bytes[1];
-    if flags & FLAG_RESERVED != 0 {
-        return Err(malformed("packed location sets a reserved bitmap bit"));
-    }
 
     let lat_e7 = i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
     let lon_e7 = i32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
@@ -233,6 +260,7 @@ fn decode_packed_v1(bytes: &[u8]) -> Result<Location, MobileError> {
         timestamp,
         battery_level,
         is_charging,
+        zone_locked: (flags & FLAG_ZONE_LOCKED != 0).then_some(true),
     })
 }
 
@@ -294,6 +322,11 @@ mod tests {
         "b17fcf244e16c0753bb700f87821990100000000f4410000a03f00c089430000904057";
     /// Locked cross-language vector B: every optional field absent (18 bytes).
     const VECTOR_B_HEX: &str = "b1003b07d0eb1bb5205a00f8782199010000";
+    /// Locked cross-language vector C (a fix moved to a privacy zone's center):
+    /// accuracy, battery and the zone mark (bit 7), nothing else (23 bytes).
+    const VECTOR_C_HEX: &str = "b198f7d64d1fc69bfd0700f87821990100000000fa4340";
+    /// Vector C without its mark: what is written while ZONE_LOCKED_WRITE_ENABLED is off.
+    const VECTOR_C_UNMARKED_HEX: &str = "b118f7d64d1fc69bfd0700f87821990100000000fa4340";
 
     fn vector_a() -> Location {
         Location {
@@ -306,6 +339,7 @@ mod tests {
             timestamp: 1_757_203_200_000,
             battery_level: Some(87),
             is_charging: Some(true),
+            zone_locked: None,
         }
     }
 
@@ -320,6 +354,22 @@ mod tests {
             timestamp: 1_757_203_200_000,
             battery_level: None,
             is_charging: None,
+            zone_locked: None,
+        }
+    }
+
+    fn vector_c() -> Location {
+        Location {
+            latitude: 52.5194999,
+            longitude: 13.4060998,
+            altitude: None,
+            speed: None,
+            heading: None,
+            accuracy: Some(500.0),
+            timestamp: 1_757_203_200_000,
+            battery_level: Some(64),
+            is_charging: None,
+            zone_locked: Some(true),
         }
     }
 
@@ -333,6 +383,54 @@ mod tests {
         assert_eq!(left.timestamp, right.timestamp, "timestamp");
         assert_eq!(left.battery_level, right.battery_level, "battery_level");
         assert_eq!(left.is_charging, right.is_charging, "is_charging");
+        assert_eq!(left.zone_locked, right.zone_locked, "zone_locked");
+    }
+
+    #[test]
+    fn cross_language_vector_c_zone_marked() {
+        let encoded = encode_location(&vector_c()).expect("encode");
+        assert_eq!(hex::encode(&encoded), VECTOR_C_HEX);
+        assert_eq!(encoded.len(), 23, "the mark costs no byte");
+        let decoded = decode_location(&hex::decode(VECTOR_C_HEX).unwrap()).expect("decode");
+        assert_same(&decoded, &vector_c());
+    }
+
+    #[test]
+    fn a_fix_without_the_mark_reads_as_none_and_some_false_is_written_as_none() {
+        let decoded = decode_location(&hex::decode(VECTOR_C_UNMARKED_HEX).unwrap()).expect("decode");
+        assert_eq!(decoded.zone_locked, None);
+        let mut not_locked = vector_c();
+        not_locked.zone_locked = Some(false);
+        assert_eq!(hex::encode(encode_location(&not_locked).unwrap()), VECTOR_C_UNMARKED_HEX);
+        // Every older vector still reads with no mark.
+        assert_eq!(decode_location(&hex::decode(VECTOR_A_HEX).unwrap()).unwrap().zone_locked, None);
+        assert_eq!(decode_location(&hex::decode(VECTOR_B_HEX).unwrap()).unwrap().zone_locked, None);
+    }
+
+    #[test]
+    fn the_mark_is_not_written_while_writing_it_is_off() {
+        // Pinned off: apps released before the readers reject a marked payload whole.
+        // Turning it on is a release decision (see ZONE_LOCKED_WRITE_ENABLED), and
+        // this test changes with it.
+        assert!(!ZONE_LOCKED_WRITE_ENABLED);
+        let marked = vector_c();
+        let written = as_written(&marked);
+        assert_eq!(written.zone_locked, None);
+        assert_eq!(hex::encode(encode_location(&written).unwrap()), VECTOR_C_UNMARKED_HEX);
+        // A fix with no mark passes through untouched (no copy).
+        assert!(matches!(as_written(&vector_a()), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn json_rows_read_the_mark_and_rows_without_it_read_none() {
+        let with = br#"{"latitude":1.0,"longitude":2.0,"altitude":null,"speed":null,"heading":null,"accuracy":300.0,"timestamp":5,"battery_level":null,"is_charging":null,"zone_locked":true}"#;
+        assert_eq!(decode_location(with).unwrap().zone_locked, Some(true));
+        let without = br#"{"latitude":1.0,"longitude":2.0,"timestamp":5}"#;
+        assert_eq!(decode_location(without).unwrap().zone_locked, None);
+        // The JSON form leaves the field out when there is no mark, so older JSON
+        // readers see exactly the document they always did.
+        let json = serde_json::to_string(&vector_a()).unwrap();
+        assert!(!json.contains("zone_locked"), "{json}");
     }
 
     #[test]
@@ -374,6 +472,7 @@ mod tests {
                 timestamp: 0,
                 battery_level: None,
                 is_charging: None,
+                zone_locked: None,
             };
             let decoded = decode_location(&encode_location(&source).expect("encode")).expect("decode");
             assert_eq!(decoded.latitude, lat, "latitude {} did not round-trip exactly", lat);
@@ -400,6 +499,7 @@ mod tests {
                 timestamp: 1,
                 battery_level: None,
                 is_charging: None,
+                zone_locked: None,
             };
             let decoded = decode_location(&encode_location(&source).expect("encode")).expect("decode");
             assert!(
@@ -432,6 +532,7 @@ mod tests {
                 timestamp: -1_757_203_200_000,
                 battery_level: (mask & 16 != 0).then_some(87),
                 is_charging: (mask & 32 != 0).then_some(mask % 3 == 0),
+                zone_locked: None,
             };
             let encoded = encode_location(&source).expect("encode");
             let expected_len = HEADER_LEN
@@ -458,6 +559,7 @@ mod tests {
                 timestamp: 7,
                 battery_level: None,
                 is_charging: state,
+                zone_locked: None,
             };
             let encoded = encode_location(&source).expect("encode");
             assert_eq!(
@@ -506,10 +608,10 @@ mod tests {
         let mut long = good.clone();
         long.push(0);
         assert!(decode_location(&long).is_err());
-        // Reserved bitmap bit set.
-        let mut reserved = good.clone();
-        reserved[1] |= FLAG_RESERVED;
-        assert!(decode_location(&reserved).is_err());
+        // The former reserved bit is the zone mark now: it reads, it does not fail.
+        let mut marked = good.clone();
+        marked[1] |= FLAG_ZONE_LOCKED;
+        assert_eq!(decode_location(&marked).expect("marked").zone_locked, Some(true));
         // Bare magic byte.
         assert!(decode_location(&[PACKED_MAGIC_V1]).is_err());
     }
@@ -549,6 +651,7 @@ mod tests {
             timestamp: 1_757_203_200_123,
             battery_level: Some(87),
             is_charging: Some(true),
+            zone_locked: None,
         };
         let json_len = serde_json::to_string(&realistic).expect("json").len();
         let packed_len = encode_location(&realistic).expect("encode").len();

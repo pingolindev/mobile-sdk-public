@@ -1,0 +1,112 @@
+{
+ "about": "Made by docs geocoding/test-name-index.py --fixture: an index of six made-up cells (packs a lookup reads only) and what a search loads.",
+ "lookups": [
+  [
+   "zuni cafe",
+   "US",
+   [
+    37.7749,
+    -122.4194
+   ],
+   [
+    "9q8yy",
+    "c20f"
+   ]
+  ],
+  [
+   "Zuni Caf\u00e9",
+   "US",
+   [
+    45.52,
+    -122.68
+   ],
+   [
+    "c20f",
+    "9q8yy"
+   ]
+  ],
+  [
+   "1 infinite loop",
+   "US",
+   [
+    37.64,
+    -121.0
+   ],
+   [
+    "9q9hr"
+   ]
+  ],
+  [
+   "10001",
+   "US",
+   [
+    37.64,
+    -121.0
+   ],
+   [
+    "dr5ru",
+    "9g3q",
+    "u0dx"
+   ]
+  ],
+  [
+   "tartine bakery",
+   null,
+   null,
+   [
+    "9q8yy"
+   ]
+  ],
+  [
+   "starbucks",
+   "US",
+   [
+    37.64,
+    -121.0
+   ],
+   []
+  ],
+  [
+   "blue bottle coffee",
+   "US",
+   [
+    37.64,
+    -121.0
+   ],
+   [
+    "9q8yy"
+   ]
+  ],
+  [
+   "market street 94102",
+   "US",
+   [
+    37.64,
+    -121.0
+   ],
+   [
+    "9q8yy"
+   ]
+  ],
+  [
+   "94102",
+   "US",
+   [
+    40.75,
+    -73.99
+   ],
+   [
+    "9q8yy"
+   ]
+  ],
+  [
+   "nowhere at all",
+   "US",
+   [
+    37.64,
+    -121.0
+   ],
+   []
+  ]
+ ]
+}

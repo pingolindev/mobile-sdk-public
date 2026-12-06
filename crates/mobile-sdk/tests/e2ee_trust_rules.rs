@@ -112,7 +112,7 @@ fn forge_wrap(recipient_pub_b64: &str, key: &[u8; 32]) -> (String, String) {
     let rb = base64::engine::general_purpose::STANDARD.decode(recipient_pub_b64).unwrap();
     let mut ra = [0u8; 32];
     ra.copy_from_slice(&rb);
-    let eph = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let eph = StaticSecret::from(rand::random::<[u8; 32]>());
     let eph_pub = PublicKey::from(&eph);
     let shared = eph.diffie_hellman(&PublicKey::from(ra));
     let wk = blake3::derive_key("pingolin.circle_key_wrap", shared.as_bytes());
@@ -152,6 +152,7 @@ fn loc(lat: f64, lon: f64) -> Location {
         timestamp: 1_790_000_000_000,
         battery_level: Some(80),
         is_charging: None,
+        zone_locked: None,
     }
 }
 
@@ -1125,6 +1126,7 @@ fn android_personal_key_slots_realign_and_resist_injection() {
         ),
         pinned_keys_json: None,
         signing_private_key_b64: Some(alice.signing_seed_b64.clone()),
+        pq_root_b64: None,
     });
     let device = CryptoManager::new();
     device.register_secure_storage(Box::new(DiskHandle(disk.clone())));

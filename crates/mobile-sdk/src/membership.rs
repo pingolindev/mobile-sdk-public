@@ -154,6 +154,11 @@ pub struct SignedMembershipStatement {
     /// Ed25519 signature (64 bytes), hex.
     pub signature_hex: String,
     pub statement: MembershipStatement,
+    /// PQ-4 (docs security/post-quantum.md 7a): the ML-DSA half of the signature (3309 bytes),
+    /// hex, by this account's ML-DSA key over the same digest; None without the root. Sent as the
+    /// request's `statement_signature_mldsa`.
+    #[uniffi(default = None)]
+    pub signature_mldsa_hex: Option<String>,
 }
 
 /// Which of this account's signing keys a statement it signed verifies under
@@ -395,11 +400,13 @@ impl CryptoManager {
             return Err(invalid("a personal key slot is no circle: no statement names it"));
         }
         let (bytes, normalized) = encode_statement(&statement)?;
-        let signature = self.sign_with_identity_key(&statement_digest(&bytes))?;
+        let digest = statement_digest(&bytes);
+        let signature = self.sign_with_identity_key(&digest)?;
         Ok(SignedMembershipStatement {
             statement_hex: hex::encode(&bytes),
             signature_hex: hex::encode(signature),
             statement: normalized,
+            signature_mldsa_hex: self.sign_with_mldsa_key(&digest),
         })
     }
 
@@ -488,18 +495,22 @@ impl CryptoManager {
     /// else under a restored identity's signing key from the portal's v2 blob.
     /// Says which; `Err` for a malformed statement or signature, like
     /// `verify_membership_statement`.
+    #[uniffi::method(default(signature_mldsa_hex = None))]
     pub fn verify_own_membership_statement(
         &self,
         statement_hex: String,
         signature_hex: String,
+        signature_mldsa_hex: Option<String>,
     ) -> Result<OwnStatementSigner, MobileError> {
         if let Ok(own) = self.signing_public_key_hex() {
-            if self.verify_membership_statement(statement_hex.clone(), signature_hex.clone(), own)? {
+            if self.verify_membership_statement(statement_hex.clone(), signature_hex.clone(), own, signature_mldsa_hex.clone())? {
                 return Ok(OwnStatementSigner::CurrentKey);
             }
         }
+        // A restored identity's statement: its ML-DSA key is not this root's, so the Ed25519
+        // half decides, as it did before statements had an ML-DSA half.
         for key in self.previous_signing_public_keys() {
-            if self.verify_membership_statement(statement_hex.clone(), signature_hex.clone(), key)? {
+            if self.verify_membership_statement(statement_hex.clone(), signature_hex.clone(), key, None)? {
                 return Ok(OwnStatementSigner::PreviousKey);
             }
         }
@@ -512,22 +523,45 @@ impl CryptoManager {
     /// whose signature does not verify, `Err` a malformed statement, signature
     /// or key. Expiry is not checked here: an accepted invitation stays the
     /// member's proof after its 7 days; the server refuses expired accepts.
+    ///
+    /// PQ-4: `signature_mldsa_hex`, the signature's ML-DSA half as served, is checked under the
+    /// ML-DSA key pinned on this device for the statement's signer in the statement's circle
+    /// (`pinned_mldsa_key_with`: only while that pin's signing key is the one the Ed25519 signature
+    /// verified under), or, for this account's own statement, its own; a half that does not
+    /// verify there is `Ok(false)`. With no half, or no ML-DSA key known for the signer, the
+    /// Ed25519 signature decides, as before.
+    #[uniffi::method(default(signature_mldsa_hex = None))]
     pub fn verify_membership_statement(
         &self,
         statement_hex: String,
         signature_hex: String,
         signer_signing_public_key_hex: String,
+        signature_mldsa_hex: Option<String>,
     ) -> Result<bool, MobileError> {
         let bytes = hex::decode(&statement_hex).map_err(|_| invalid("statement is not hex"))?;
-        decode_statement(&bytes)?;
+        let parsed = decode_statement(&bytes)?;
         let key = key_bytes("signer_signing_public_key_hex", &signer_signing_public_key_hex)?;
         let verifying_key = VerifyingKey::from_bytes(&key).map_err(|_| MobileError::InvalidKey)?;
         let signature = hex::decode(&signature_hex).map_err(|_| invalid("signature is not hex"))?;
         let signature = <[u8; 64]>::try_from(signature.as_slice())
             .map_err(|_| invalid("signature must be 64 bytes"))?;
-        Ok(verifying_key
-            .verify_strict(&statement_digest(&bytes), &Signature::from_bytes(&signature))
-            .is_ok())
+        let digest = statement_digest(&bytes);
+        if verifying_key.verify_strict(&digest, &Signature::from_bytes(&signature)).is_err() {
+            return Ok(false);
+        }
+        let Some(half) = signature_mldsa_hex.filter(|h| !h.trim().is_empty()) else {
+            return Ok(true);
+        };
+        let own = self.signing_public_key_hex().ok().is_some_and(|own| own.eq_ignore_ascii_case(&hex::encode(key)));
+        let mldsa_key = if own {
+            self.own_mldsa_public_key()
+        } else {
+            self.pinned_mldsa_key_with(&parsed.circle_id, &parsed.signer_user_id, &hex::encode(key))
+        };
+        Ok(match mldsa_key {
+            Some(mldsa_key) => hex::decode(half.trim()).map_or(false, |half| mldsa_key.verify(&digest, &half)),
+            None => true,
+        })
     }
 
     /// Read a statement's fields without verifying it (e.g. to find which pin
@@ -552,6 +586,7 @@ impl CryptoManager {
     /// withdrawn, tombstoned or departed. The keys must change: a version-only
     /// re-sign is refused. An address invitation is never renewed.
     #[allow(clippy::too_many_arguments)]
+    #[uniffi::method(default(original_signature_mldsa_hex = None))]
     pub fn renew_invitation(
         &self,
         circle_id: String,
@@ -561,6 +596,7 @@ impl CryptoManager {
         new_subject_sharing_public_key_hex: String,
         new_subject_signing_public_key_hex: String,
         facts: InvitationRenewalFacts,
+        original_signature_mldsa_hex: Option<String>,
     ) -> Result<SignedMembershipStatement, MobileError> {
         let bytes = hex::decode(&original_statement_hex).map_err(|_| invalid("statement is not hex"))?;
         let original = decode_statement(&bytes)?;
@@ -591,7 +627,12 @@ impl CryptoManager {
         };
         let mut verified = false;
         for key in signer_keys {
-            if self.verify_membership_statement(original_statement_hex.clone(), original_signature_hex.clone(), key)? {
+            if self.verify_membership_statement(
+                original_statement_hex.clone(),
+                original_signature_hex.clone(),
+                key,
+                original_signature_mldsa_hex.clone(),
+            )? {
                 verified = true;
                 break;
             }

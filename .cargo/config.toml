@@ -63,3 +63,18 @@ rustflags = ["-Clink-arg=-Wl,-z,max-page-size=16384"]
 
 [target.i686-linux-android]
 rustflags = ["-Clink-arg=-Wl,-z,max-page-size=16384"]
+
+# ---------------------------------------------------------------------------
+# SQLite without memory statistics. By default the bundled SQLite counts
+# every allocation under one process-wide lock, so SQLite work on several
+# threads runs one at a time. Tiles are loaded six at a time
+# (geocoding.rs load_tiles): on a slow phone four compact cells built at
+# once took 3.2 s with the statistics and 2.2 s without, one alone 1.9 s.
+# Nothing here reads them (sqlite3_memory_used, soft heap limits).
+# libsqlite3-sys's build script takes the flag from this variable, on
+# every target; compact.rs's test sqlite_keeps_no_memory_statistics fails
+# when it is missing. Set in both config files, as the flags above.
+# ---------------------------------------------------------------------------
+
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

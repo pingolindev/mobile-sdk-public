@@ -84,6 +84,12 @@ pub struct SrpLoginProof {
     /// and optionally usable for post-auth channel binding. Callers that
     /// don't need it can ignore this field.
     pub session_key: String,
+    /// Post-quantum D2 (docs security/post-quantum.md, 7d): the login key, from the same
+    /// bcrypt output as `x` (`login_key_from_bcrypt`), sent in step 2 as `login_key` beside
+    /// `client_proof`. A step 2 answer without `server_proof` means the server took this key
+    /// and ran no SRP; it stands only when this key was sent.
+    #[uniffi(default = None)]
+    pub login_key: Option<String>,
 }
 
 // SECURITY: Custom Debug impl to prevent SRP proof (M1) and shared session key
@@ -94,6 +100,7 @@ impl std::fmt::Debug for SrpLoginProof {
             .field("client_public", &self.client_public)
             .field("client_proof", &"[REDACTED]")
             .field("session_key", &"[REDACTED]")
+            .field("login_key", &self.login_key.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -193,7 +200,28 @@ pub fn srp_compute_login_proof(
         client_public: B64.encode(&a_pub),
         client_proof: B64.encode(verifier.proof()),
         session_key: B64.encode(verifier.key()),
+        login_key: Some(login_key_of(&preprocessed)),
     })
+}
+
+/// The context of the login key's BLAKE3 derive_key.
+pub const LOGIN_KEY_CONTEXT: &str = "pingolin.login_key.v1";
+
+fn login_key_of(bcrypt_output: &str) -> String {
+    let mut key = blake3::derive_key(LOGIN_KEY_CONTEXT, bcrypt_output.as_bytes());
+    let encoded = B64.encode(key);
+    key.zeroize();
+    encoded
+}
+
+/// Post-quantum D2 (docs security/post-quantum.md, 7d): the login key, standard base64 of
+/// BLAKE3 derive_key("pingolin.login_key.v1", the bcrypt output as UTF-8), for a client that
+/// runs bcrypt itself (both Android apps). The same bcrypt output its SRP `x` starts from;
+/// the account site derives the same (auth account/src/lib/srp.ts loginKeyFromBcrypt).
+#[uniffi::export]
+pub fn login_key_from_bcrypt(bcrypt_output: String) -> String {
+    let bcrypt_output = Zeroizing::new(bcrypt_output);
+    login_key_of(&bcrypt_output)
 }
 
 /// The byte encoding a client used for A, B and S when it computed M1. The
@@ -572,6 +600,7 @@ mod tests {
         const VERIFIER: &str = "aaaaSECRETSRPVERIFIERaaaa";
         const PROOF: &str = "bbbbSECRETCLIENTPROOFbbbb";
         const SESSION_KEY: &str = "ccccSECRETSESSIONKEYcccc";
+        const LOGIN_KEY: &str = "ddddSECRETLOGINKEYdddd";
 
         let reg = SrpRegistrationData {
             salt: "salt-is-a-public-SRP-parameter".into(),
@@ -594,6 +623,7 @@ mod tests {
             client_public: "A-is-a-public-ephemeral".into(),
             client_proof: PROOF.into(),
             session_key: SESSION_KEY.into(),
+            login_key: Some(LOGIN_KEY.into()),
         };
         for (how, rendered) in [
             ("Debug", format!("{proof:?}")),
@@ -603,8 +633,36 @@ mod tests {
         ] {
             assert!(!rendered.contains(PROOF), "{how} leaked M1: {rendered}");
             assert!(!rendered.contains(SESSION_KEY), "{how} leaked K: {rendered}");
+            assert!(!rendered.contains(LOGIN_KEY), "{how} leaked the login key: {rendered}");
             assert!(rendered.contains("[REDACTED]"), "{how} has no redaction marker: {rendered}");
             assert!(rendered.contains("A-is-a-public-ephemeral"), "{how}: {rendered}");
         }
+    }
+
+    /// The account site pins the same bytes (auth account/test/login-key.test.ts): two BLAKE3
+    /// implementations, one key.
+    #[test]
+    fn the_login_key_is_the_account_sites() {
+        assert_eq!(LOGIN_KEY_CONTEXT, "pingolin.login_key.v1");
+        assert_eq!(
+            login_key_from_bcrypt("$2a$12$abcdefghijklmnopqrstuuJ0ZbBSgaeXYlCwOfVOeIJvA1fFP5r5m".into()),
+            "ruHwaeLRS0vswYPfvyo9GgvMQlSUmvNJpAcPq2Pveck="
+        );
+    }
+
+    #[test]
+    fn the_login_proof_carries_the_key_of_its_own_bcrypt_output() {
+        let reg = srp_generate_registration("key@example.test".into(), "hunter2;\"x\"".into()).unwrap();
+        let server = B64.encode(SrpClient::<Sha256>::new(&G_2048).compute_public_ephemeral(&[5u8; 32]));
+        let proof = srp_compute_login_proof(
+            "key@example.test".into(),
+            "hunter2;\"x\"".into(),
+            reg.salt.clone(),
+            reg.bcrypt_salt.clone(),
+            server,
+        )
+        .unwrap();
+        let bcrypt_output = bcrypt_with_mcf_salt("hunter2;\"x\"", &reg.bcrypt_salt).unwrap();
+        assert_eq!(proof.login_key, Some(login_key_from_bcrypt(bcrypt_output)));
     }
 }

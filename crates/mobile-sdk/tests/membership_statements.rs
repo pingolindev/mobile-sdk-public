@@ -129,7 +129,7 @@ fn holding_circle_key(m: &CryptoManager, circle: &str, version: i32) {
     let recipient = base64::engine::general_purpose::STANDARD.decode(m.export_public_key().unwrap()).unwrap();
     let mut ra = [0u8; 32];
     ra.copy_from_slice(&recipient);
-    let eph = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let eph = StaticSecret::from(rand::random::<[u8; 32]>());
     let wrapping = blake3::derive_key("pingolin.circle_key_wrap", eph.diffie_hellman(&PublicKey::from(ra)).as_bytes());
     let mut nonce = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -142,7 +142,7 @@ fn holding_circle_key(m: &CryptoManager, circle: &str, version: i32) {
 }
 
 fn verifies(m: &CryptoManager, statement_hex: &str, signature_hex: &str) -> bool {
-    m.verify_membership_statement(statement_hex.into(), signature_hex.into(), SIGNER_PUB.into())
+    m.verify_membership_statement(statement_hex.into(), signature_hex.into(), SIGNER_PUB.into(), None)
         .unwrap_or(false)
 }
 
@@ -203,7 +203,7 @@ fn every_flipped_bit_is_refused() {
             for bit in 0..8 {
                 let mut tampered = bytes.clone();
                 tampered[i] ^= 1 << bit;
-                let r = m.verify_membership_statement(hex::encode(&tampered), sig.into(), SIGNER_PUB.into());
+                let r = m.verify_membership_statement(hex::encode(&tampered), sig.into(), SIGNER_PUB.into(), None);
                 assert!(!matches!(r, Ok(true)), "byte {i} bit {bit} of a signed statement still verifies");
             }
         }
@@ -278,7 +278,7 @@ fn kind_and_length_confusion_is_refused() {
     let m = CryptoManager::new();
     let malformed = |bytes: &[u8]| {
         m.parse_membership_statement(hex::encode(bytes)).is_err()
-            && m.verify_membership_statement(hex::encode(bytes), V1_SIGNATURE.into(), SIGNER_PUB.into()).is_err()
+            && m.verify_membership_statement(hex::encode(bytes), V1_SIGNATURE.into(), SIGNER_PUB.into(), None).is_err()
     };
     let v1b = hex::decode(V1_STATEMENT).unwrap();
     let v2b = hex::decode(V2_STATEMENT).unwrap();
@@ -340,7 +340,7 @@ fn a_format_1_statement_is_refused() {
     const FORMAT_1_V1_SIGNATURE: &str = "71558b4587a74fbe4af018e29d7b918ee7ca73f3b6472ab0db297a3317daec523ec3d8c8519defc41c950cac2f6d9bcbad59997c4afe23a00809ea5f0c16dc02";
     let m = CryptoManager::new();
     assert!(m.parse_membership_statement(FORMAT_1_V1.into()).is_err());
-    assert!(m.verify_membership_statement(FORMAT_1_V1.into(), FORMAT_1_V1_SIGNATURE.into(), SIGNER_PUB.into()).is_err());
+    assert!(m.verify_membership_statement(FORMAT_1_V1.into(), FORMAT_1_V1_SIGNATURE.into(), SIGNER_PUB.into(), None).is_err());
     // Relabelled as format 2 it is the wrong length for kind 1.
     let mut relabelled = hex::decode(FORMAT_1_V1).unwrap();
     relabelled[0] = 2;
@@ -382,7 +382,7 @@ fn the_kind_specific_signers_fill_ids_and_times() {
     assert_eq!(v.statement.expires_at, 0);
     for s in [&a, &b, &e, &v] {
         assert_eq!(s.statement.at_version, 3, "at_version = the device's active version");
-        assert!(m.verify_membership_statement(s.statement_hex.clone(), s.signature_hex.clone(), me.clone()).unwrap());
+        assert!(m.verify_membership_statement(s.statement_hex.clone(), s.signature_hex.clone(), me.clone(), None).unwrap());
         assert_eq!(m.parse_membership_statement(s.statement_hex.clone()).unwrap(), s.statement);
         assert!(!verifies(&m, &s.statement_hex, &s.signature_hex), "another signer's key does not verify it");
     }
@@ -417,14 +417,14 @@ fn bad_input_is_refused() {
     assert!(matches!(keyless.sign_membership_statement(v1()), Err(MobileError::KeyNotFound(_))));
 
     // Verification inputs.
-    assert!(m.verify_membership_statement("zz".into(), V1_SIGNATURE.into(), SIGNER_PUB.into()).is_err());
-    assert!(m.verify_membership_statement(V1_STATEMENT.into(), "00".repeat(63), SIGNER_PUB.into()).is_err());
-    assert!(m.verify_membership_statement(V1_STATEMENT.into(), V1_SIGNATURE.into(), "00".repeat(31)).is_err());
+    assert!(m.verify_membership_statement("zz".into(), V1_SIGNATURE.into(), SIGNER_PUB.into(), None).is_err());
+    assert!(m.verify_membership_statement(V1_STATEMENT.into(), "00".repeat(63), SIGNER_PUB.into(), None).is_err());
+    assert!(m.verify_membership_statement(V1_STATEMENT.into(), V1_SIGNATURE.into(), "00".repeat(31), None).is_err());
     let other = CryptoManager::new();
     other.generate_signing_keypair();
     assert!(
         matches!(
-            m.verify_membership_statement(V1_STATEMENT.into(), V1_SIGNATURE.into(), other.signing_public_key_hex().unwrap()),
+            m.verify_membership_statement(V1_STATEMENT.into(), V1_SIGNATURE.into(), other.signing_public_key_hex().unwrap(), None),
             Ok(false)
         ),
         "a well-formed statement under another key is false, not an error"
@@ -446,7 +446,7 @@ fn pinned_signing_key_is_the_circle_pin_else_the_identity_pin() {
     // V1 is signed by SIGNER, whose key is SIGNER_PUB.
     let verifies_on = |device: &CryptoManager, circle: &str| -> Option<bool> {
         let key = device.pinned_signing_key(circle.into(), SIGNER.into())?;
-        Some(device.verify_membership_statement(V1_STATEMENT.into(), V1_SIGNATURE.into(), key).unwrap())
+        Some(device.verify_membership_statement(V1_STATEMENT.into(), V1_SIGNATURE.into(), key, None).unwrap())
     };
 
     let device = CryptoManager::new();
@@ -552,7 +552,7 @@ fn renew_binds_the_new_keys_and_keeps_the_rest() {
         let (a, b) = two_admins(b_version);
         let (st, sig, original) = original_invitation(&a, ADMIN_A, MembershipStatementKind::InvitationToAccount, now - 3600, 3);
         let renewed = b
-            .renew_invitation(CIRCLE.into(), ADMIN_B.into(), st, sig, hexseq(0x41).to_uppercase(), hexseq(0x61), facts_ok())
+            .renew_invitation(CIRCLE.into(), ADMIN_B.into(), st, sig, hexseq(0x41).to_uppercase(), hexseq(0x61), facts_ok(), None)
             .unwrap();
         assert_eq!(
             renewed.statement,
@@ -566,13 +566,13 @@ fn renew_binds_the_new_keys_and_keeps_the_rest() {
             "at v{b_version}: new keys, same id, times and user"
         );
         assert!(b
-            .verify_membership_statement(renewed.statement_hex.clone(), renewed.signature_hex.clone(), b.signing_public_key_hex().unwrap())
+            .verify_membership_statement(renewed.statement_hex.clone(), renewed.signature_hex.clone(), b.signing_public_key_hex().unwrap(), None)
             .unwrap());
     }
     // B's own earlier invitation verifies under B's own key.
     let (_, b) = two_admins(4);
     let (st, sig, _) = original_invitation(&b, ADMIN_B, MembershipStatementKind::InvitationToAccount, now - 60, 2);
-    assert_eq!(b.renew_invitation(CIRCLE.into(), ADMIN_B.into(), st, sig, hexseq(0x41), hexseq(0x61), facts_ok()).unwrap().statement.at_version, 4);
+    assert_eq!(b.renew_invitation(CIRCLE.into(), ADMIN_B.into(), st, sig, hexseq(0x41), hexseq(0x61), facts_ok(), None).unwrap().statement.at_version, 4);
 }
 
 /// Everything else is refused: a version-only re-sign, an address invitation
@@ -584,7 +584,7 @@ fn renew_refuses_what_it_must() {
     let (a, b) = two_admins(4);
     let now = chrono::Utc::now().timestamp();
     let renew = |st: &str, sig: &str, circle: &str, sharing: String, signing: String, facts: InvitationRenewalFacts| {
-        b.renew_invitation(circle.into(), ADMIN_B.into(), st.into(), sig.into(), sharing, signing, facts)
+        b.renew_invitation(circle.into(), ADMIN_B.into(), st.into(), sig.into(), sharing, signing, facts, None)
     };
     let refused_for = |r: Result<pingolin_mobile::SignedMembershipStatement, MobileError>, why: &str| {
         matches!(r, Err(MobileError::InvalidInput(m)) if m.contains(why))
@@ -644,17 +644,17 @@ fn renewal_facts_describe_the_signer_now() {
     assert_eq!(b.pinned_signing_key(CIRCLE.into(), ADMIN_A.into()), Some(a.signing_public_key_hex().unwrap()), "identity pin kept");
     let departed = InvitationRenewalFacts { original_signer_is_owner_or_admin_now: false, ..facts_ok() };
     assert!(matches!(
-        b.renew_invitation(CIRCLE.into(), ADMIN_B.into(), st.clone(), sig.clone(), hexseq(0x41), hexseq(0x61), departed),
+        b.renew_invitation(CIRCLE.into(), ADMIN_B.into(), st.clone(), sig.clone(), hexseq(0x41), hexseq(0x61), departed, None),
         Err(MobileError::InvalidInput(m)) if m.contains("no longer an owner or admin")
     ));
     // The gap the fact closes: the departed signer's statement still verifies.
-    assert!(b.renew_invitation(CIRCLE.into(), ADMIN_B.into(), st, sig, hexseq(0x41), hexseq(0x61), facts_ok()).is_ok());
+    assert!(b.renew_invitation(CIRCLE.into(), ADMIN_B.into(), st, sig, hexseq(0x41), hexseq(0x61), facts_ok(), None).is_ok());
 
     // B demoted: its own earlier invitation is not renewed either.
     let (own_st, own_sig, _) = original_invitation(&b, ADMIN_B, MembershipStatementKind::InvitationToAccount, now - 60, 2);
     let demoted = InvitationRenewalFacts { renewer_is_owner_or_admin: false, ..facts_ok() };
     assert!(matches!(
-        b.renew_invitation(CIRCLE.into(), ADMIN_B.into(), own_st, own_sig, hexseq(0x41), hexseq(0x61), demoted),
+        b.renew_invitation(CIRCLE.into(), ADMIN_B.into(), own_st, own_sig, hexseq(0x41), hexseq(0x61), demoted, None),
         Err(MobileError::InvalidInput(m)) if m.contains("renewer is not an owner or admin")
     ));
 }

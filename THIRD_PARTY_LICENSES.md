@@ -36,21 +36,24 @@ is lower than this one. The difference is deliberate, not a disagreement.
 
 ## crates/mobile-sdk — libpingolin_mobile.so / PingolinMobile.xcframework
 
-- Apache License 2.0 — 164 crates
+- Apache License 2.0 — 180 crates
 - MIT License — 47 crates
 - Unicode License v3 — 19 crates
+- BSD 3-Clause "New" or "Revised" License — 8 crates
 - Mozilla Public License 2.0 — 6 crates
-- BSD 3-Clause "New" or "Revised" License — 5 crates
 - GNU General Public License v3.0 or later — 3 crates
 - ISC License — 3 crates
 - BSD 2-Clause "Simplified" License — 1 crate
 - Community Data License Agreement Permissive 2.0 — 1 crate
+- zlib License — 1 crate
 
 ### Apache License 2.0
 
 Used by:
 
-- [derive-where 1.6.1](https://github.com/ModProg/derive-where)
+- [cmov 0.5.4](https://github.com/RustCrypto/utils)
+- [ctutils 0.4.8](https://github.com/RustCrypto/utils)
+- [derive-where 1.7.0](https://github.com/ModProg/derive-where)
 - [static_assertions 1.1.0](https://github.com/nvzqz/static-assertions-rs)
 - [utf8_iter 1.0.4](https://github.com/hsivonen/utf8_iter)
 - [zeroize 1.9.0](https://github.com/RustCrypto/utils)
@@ -2184,7 +2187,7 @@ limitations under the License.
 
 Used by:
 
-- [ed25519 2.2.3](https://github.com/RustCrypto/signatures/tree/master/ed25519)
+- [ed25519 3.0.0](https://github.com/RustCrypto/signatures)
 
 ```text
                               Apache License
@@ -3028,7 +3031,6 @@ limitations under the License.
 
 Used by:
 
-- [ahash 0.8.12](https://github.com/tkaitchuck/ahash)
 - [arrayvec 0.7.7](https://github.com/bluss/arrayvec)
 - [async-compression 0.4.42](https://github.com/Nullus157/async-compression)
 - [atomic-waker 1.1.2](https://github.com/smol-rs/atomic-waker)
@@ -3047,9 +3049,8 @@ Used by:
 - [fastrand 2.4.1](https://github.com/smol-rs/fastrand)
 - [flate2 1.1.9](https://github.com/rust-lang/flate2-rs)
 - [fnv 1.0.7](https://github.com/servo/rust-fnv)
-- [form_urlencoded 1.2.2](https://github.com/servo/rust-url)
-- [group 0.13.0](https://github.com/zkcrypto/group)
-- [hashbrown 0.14.5](https://github.com/rust-lang/hashbrown)
+- [form_urlencoded 1.2.3](https://github.com/servo/rust-url)
+- [group 0.14.0](https://github.com/zkcrypto/group)
 - [hashbrown 0.17.1](https://github.com/rust-lang/hashbrown)
 - [heck 0.5.0](https://github.com/withoutboats/heck)
 - [httparse 1.10.1](https://github.com/seanmonstar/httparse)
@@ -3083,7 +3084,7 @@ Used by:
 - [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait)
 - [tempfile 3.27.0](https://github.com/Stebalien/tempfile)
 - [thread_local 1.1.9](https://github.com/Amanieu/thread_local-rs)
-- [url 2.5.8](https://github.com/servo/rust-url)
+- [url 2.5.9](https://github.com/servo/rust-url)
 - [uuid 1.23.4](https://github.com/uuid-rs/uuid)
 
 ```text
@@ -3295,7 +3296,7 @@ limitations under the License.
 
 Used by:
 
-- [ff 0.13.1](https://github.com/zkcrypto/ff)
+- [ff 0.14.0](https://github.com/zkcrypto/ff)
 
 ```text
                               Apache License
@@ -3507,7 +3508,7 @@ limitations under the License.
 
 Used by:
 
-- [hashlink 0.9.1](https://github.com/kyren/hashlink)
+- [hashlink 0.12.2](https://github.com/djc/hashlink)
 
 ```text
                               Apache License
@@ -3718,33 +3719,47 @@ limitations under the License.
 Used by:
 
 - [argon2 0.5.3](https://github.com/RustCrypto/password-hashes/tree/master/argon2)
-- [base16ct 0.2.0](https://github.com/RustCrypto/formats/tree/master/base16ct)
+- [base16ct 1.0.0](https://github.com/RustCrypto/formats)
 - [base64ct 1.8.3](https://github.com/RustCrypto/formats)
 - [blake2 0.10.6](https://github.com/RustCrypto/hashes)
 - [block-buffer 0.10.4](https://github.com/RustCrypto/utils)
+- [block-buffer 0.12.1](https://github.com/RustCrypto/utils)
 - [blowfish 0.9.1](https://github.com/RustCrypto/block-ciphers)
 - [chacha20 0.9.1](https://github.com/RustCrypto/stream-ciphers)
 - [chacha20poly1305 0.10.1](https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305)
 - [cipher 0.4.4](https://github.com/RustCrypto/traits)
-- [const-oid 0.9.6](https://github.com/RustCrypto/formats/tree/master/const-oid)
+- [const-oid 0.10.3](https://github.com/RustCrypto/formats)
+- [cpubits 0.1.1](https://github.com/RustCrypto/utils)
 - [cpufeatures 0.2.17](https://github.com/RustCrypto/utils)
 - [cpufeatures 0.3.0](https://github.com/RustCrypto/utils)
-- [crypto-bigint 0.5.5](https://github.com/RustCrypto/crypto-bigint)
+- [crypto-bigint 0.7.11](https://github.com/RustCrypto/crypto-bigint)
 - [crypto-common 0.1.7](https://github.com/RustCrypto/traits)
+- [crypto-common 0.2.2](https://github.com/RustCrypto/traits)
 - [crypto_secretbox 0.1.1](https://github.com/RustCrypto/nacl-compat/tree/master/crypto_secretbox)
-- [der 0.7.10](https://github.com/RustCrypto/formats/tree/master/der)
+- [der 0.8.3](https://github.com/RustCrypto/formats)
 - [digest 0.10.7](https://github.com/RustCrypto/traits)
-- [elliptic-curve 0.13.8](https://github.com/RustCrypto/traits/tree/master/elliptic-curve)
+- [digest 0.11.3](https://github.com/RustCrypto/traits)
+- [elliptic-curve 0.14.3](https://github.com/RustCrypto/traits)
+- [hash2curve 0.14.0](https://github.com/RustCrypto/elliptic-curves)
+- [hybrid-array 0.4.15](https://github.com/RustCrypto/hybrid-array)
 - [inout 0.1.4](https://github.com/RustCrypto/utils)
+- [keccak 0.2.2](https://github.com/RustCrypto/sponges)
+- [ml-kem 0.3.4](https://github.com/RustCrypto/KEMs)
+- [module-lattice 0.2.4](https://github.com/RustCrypto/KEMs)
 - [opaque-debug 0.3.1](https://github.com/RustCrypto/utils)
 - [password-hash 0.5.0](https://github.com/RustCrypto/traits/tree/master/password-hash)
 - [poly1305 0.8.0](https://github.com/RustCrypto/universal-hashes)
 - [salsa20 0.10.2](https://github.com/RustCrypto/stream-ciphers)
-- [sec1 0.7.3](https://github.com/RustCrypto/formats/tree/master/sec1)
+- [sec1 0.8.1](https://github.com/RustCrypto/formats)
 - [sha2 0.10.9](https://github.com/RustCrypto/hashes)
-- [signature 2.2.0](https://github.com/RustCrypto/traits/tree/master/signature)
+- [sha2 0.11.3](https://github.com/RustCrypto/hashes)
+- [sha3 0.12.0](https://github.com/RustCrypto/hashes)
+- [shake 0.1.0](https://github.com/RustCrypto/XOFs)
+- [signature 3.0.0](https://github.com/RustCrypto/traits)
+- [sponge-cursor 0.1.0](https://github.com/RustCrypto/utils)
 - [srp 0.6.0](https://github.com/RustCrypto/PAKEs)
 - [universal-hash 0.5.1](https://github.com/RustCrypto/traits)
+- [x-wing 0.1.1](https://github.com/RustCrypto/KEMs/tree/master/x-wing)
 
 ```text
                               Apache License
@@ -4167,6 +4182,7 @@ limitations under the License.
 
 Used by:
 
+- [rand_core 0.10.1](https://github.com/rust-random/rand_core)
 - [rand_core 0.6.4](https://github.com/rust-random/rand)
 
 ```text
@@ -5640,6 +5656,7 @@ Used by:
 - [blake3 1.8.5](https://github.com/BLAKE3-team/BLAKE3)
 - [constant_time_eq 0.4.2](https://github.com/cesarb/constant_time_eq)
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
+- [kem 0.3.0](https://github.com/RustCrypto/traits)
 - [libc 0.2.186](https://github.com/rust-lang/libc)
 - [miniz_oxide 0.8.9](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
 - [pin-project-internal 1.1.13](https://github.com/taiki-e/pin-project)
@@ -5648,6 +5665,7 @@ Used by:
 - [proc-macro2 1.0.106](https://github.com/dtolnay/proc-macro2)
 - [quote 1.0.46](https://github.com/dtolnay/quote)
 - [rand 0.8.6](https://github.com/rust-random/rand)
+- [rustversion 1.0.22](https://github.com/dtolnay/rustversion)
 - [ryu 1.0.23](https://github.com/dtolnay/ryu)
 - [semver 1.0.28](https://github.com/dtolnay/semver)
 - [serde 1.0.228](https://github.com/serde-rs/serde)
@@ -5657,12 +5675,11 @@ Used by:
 - [serde_urlencoded 0.7.1](https://github.com/nox/serde_urlencoded)
 - [siphasher 0.3.11](https://github.com/jedisct1/rust-siphash)
 - [syn 2.0.118](https://github.com/dtolnay/syn)
+- [syn 3.0.10](https://github.com/dtolnay/syn)
 - [sync_wrapper 1.0.2](https://github.com/Actyx/sync_wrapper)
-- [thiserror-impl 2.0.18](https://github.com/dtolnay/thiserror)
-- [thiserror 2.0.18](https://github.com/dtolnay/thiserror)
+- [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
+- [thiserror 2.0.21](https://github.com/dtolnay/thiserror)
 - [unicode-ident 1.0.24](https://github.com/dtolnay/unicode-ident)
-- [zstd-safe 7.2.4](https://github.com/gyscos/zstd-rs)
-- [zstd-sys 2.0.16+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
 
 ```text
 Apache License
@@ -6070,6 +6087,46 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
+- [zstd-safe 7.4.0](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.1.2+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd 0.13.4](https://github.com/gyscos/zstd-rs)
+
+```text
+BSD 3-Clause License
+
+Copyright (c) 2026, Alexandre Bury
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+```
+
+### BSD 3-Clause "New" or "Revised" License
+
+Used by:
+
 - [subtle 2.6.1](https://github.com/dalek-cryptography/subtle)
 
 ```text
@@ -6109,7 +6166,47 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [ed25519-dalek 2.2.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek)
+- [curve25519-dalek 5.1.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
+
+```text
+Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
+Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+```
+
+### BSD 3-Clause "New" or "Revised" License
+
+Used by:
+
+- [ed25519-dalek 3.0.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek)
 
 ```text
 Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
@@ -6147,7 +6244,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [x25519-dalek 2.0.1](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek)
+- [x25519-dalek 3.0.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek)
 
 ```text
 Copyright (c) 2017-2021 isis agora lovecruft. All rights reserved.
@@ -6179,27 +6276,6 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
-
-```
-
-### BSD 3-Clause "New" or "Revised" License
-
-Used by:
-
-- [curve25519-dalek 4.1.3](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
-
-```text
-Copyright (c) <year> <owner>. 
-
-Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ```
 
@@ -7278,11 +7354,11 @@ THE SOFTWARE.
 
 Used by:
 
-- [libsqlite3-sys 0.28.0](https://github.com/rusqlite/rusqlite)
-- [rusqlite 0.31.0](https://github.com/rusqlite/rusqlite)
+- [libsqlite3-sys 0.39.1](https://github.com/rusqlite/rusqlite)
+- [rusqlite 0.41.1](https://github.com/rusqlite/rusqlite)
 
 ```text
-Copyright (c) 2014-2021 The rusqlite developers
+Copyright (c) 2014 The rusqlite developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -7954,7 +8030,7 @@ Used by:
 
 - [tokio-stream 0.1.18](https://github.com/tokio-rs/tokio)
 - [tokio-util 0.7.18](https://github.com/tokio-rs/tokio)
-- [tokio 1.52.3](https://github.com/tokio-rs/tokio)
+- [tokio 1.53.3](https://github.com/tokio-rs/tokio)
 
 ```text
 MIT License
@@ -8017,7 +8093,7 @@ SOFTWARE.
 Used by:
 
 - [cargo_metadata 0.19.2](https://github.com/oli-obk/cargo_metadata)
-- [voprf 0.5.0](https://github.com/facebook/voprf/)
+- [sid-voprf 0.6.2](https://github.com/structured-id/sid)
 - [zmij 1.0.21](https://github.com/dtolnay/zmij)
 
 ```text
@@ -8144,24 +8220,6 @@ SOFTWARE.
 
 Used by:
 
-- [zstd 0.13.3](https://github.com/gyscos/zstd-rs)
-
-```text
-The MIT License (MIT)
-Copyright (c) 2016 Alexandre Bury
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-```
-
-### MIT License
-
-Used by:
-
 - [nu-ansi-term 0.50.3](https://github.com/nushell/nu-ansi-term)
 
 ```text
@@ -8195,6 +8253,7 @@ SOFTWARE.
 Used by:
 
 - [generic-array 0.14.7](https://github.com/fizyk20/generic-array.git)
+- [generic-array 1.4.5](https://github.com/fizyk20/generic-array.git)
 
 ```text
 The MIT License (MIT)
@@ -8730,10 +8789,38 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 
 ```
 
+### zlib License
+
+Used by:
+
+- [foldhash 0.2.0](https://github.com/orlp/foldhash)
+
+```text
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+```
+
 
 ## Workspace — note-collab-sdk (libnote_collab_sdk.so) and track-proto
 
-- Apache License 2.0 — 128 crates
+- Apache License 2.0 — 131 crates
 - MIT License — 40 crates
 - Mozilla Public License 2.0 — 9 crates
 - BSD 3-Clause "New" or "Revised" License — 4 crates
@@ -10450,7 +10537,7 @@ limitations under the License.
 
 Used by:
 
-- [ed25519 2.2.3](https://github.com/RustCrypto/signatures/tree/master/ed25519)
+- [ed25519 3.0.0](https://github.com/RustCrypto/signatures)
 
 ```text
                               Apache License
@@ -11554,21 +11641,24 @@ Used by:
 
 - [blake2 0.10.6](https://github.com/RustCrypto/hashes)
 - [block-buffer 0.10.4](https://github.com/RustCrypto/utils)
+- [block-buffer 0.12.1](https://github.com/RustCrypto/utils)
 - [chacha20 0.9.1](https://github.com/RustCrypto/stream-ciphers)
 - [chacha20poly1305 0.10.1](https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305)
 - [cipher 0.4.4](https://github.com/RustCrypto/traits)
 - [cpufeatures 0.2.17](https://github.com/RustCrypto/utils)
 - [cpufeatures 0.3.0](https://github.com/RustCrypto/utils)
 - [crypto-common 0.1.7](https://github.com/RustCrypto/traits)
-- [crypto_box 0.9.1](https://github.com/RustCrypto/nacl-compat/tree/master/crypto_box)
+- [crypto-common 0.2.2](https://github.com/RustCrypto/traits)
 - [crypto_secretbox 0.1.1](https://github.com/RustCrypto/nacl-compat/tree/master/crypto_secretbox)
 - [digest 0.10.7](https://github.com/RustCrypto/traits)
+- [digest 0.11.3](https://github.com/RustCrypto/traits)
+- [hybrid-array 0.4.15](https://github.com/RustCrypto/hybrid-array)
 - [inout 0.1.4](https://github.com/RustCrypto/utils)
 - [opaque-debug 0.3.1](https://github.com/RustCrypto/utils)
 - [poly1305 0.8.0](https://github.com/RustCrypto/universal-hashes)
 - [salsa20 0.10.2](https://github.com/RustCrypto/stream-ciphers)
-- [sha2 0.10.9](https://github.com/RustCrypto/hashes)
-- [signature 2.2.0](https://github.com/RustCrypto/traits/tree/master/signature)
+- [sha2 0.11.3](https://github.com/RustCrypto/hashes)
+- [signature 3.0.0](https://github.com/RustCrypto/traits)
 - [universal-hash 0.5.1](https://github.com/RustCrypto/traits)
 
 ```text
@@ -13260,7 +13350,47 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [ed25519-dalek 2.2.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek)
+- [curve25519-dalek 5.1.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
+
+```text
+Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
+Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+```
+
+### BSD 3-Clause "New" or "Revised" License
+
+Used by:
+
+- [ed25519-dalek 3.0.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek)
 
 ```text
 Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
@@ -13291,27 +13421,6 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
-
-```
-
-### BSD 3-Clause "New" or "Revised" License
-
-Used by:
-
-- [curve25519-dalek 4.1.3](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
-
-```text
-Copyright (c) <year> <owner>. 
-
-Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ```
 

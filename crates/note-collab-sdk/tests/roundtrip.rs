@@ -296,3 +296,23 @@ fn safety_number_is_symmetric_and_60_digits() {
     // 60 digits + 11 spaces = 71 chars.
     assert_eq!(from_self.len(), 71);
 }
+
+/// A share-wrap signature made on ed25519-dalek 2.2 (RFC 8032 test 1 key) over
+/// a wrap sealed by crypto_box 0.9. Pins the signature bytes across the move to
+/// ed25519-dalek 3 / curve25519-dalek 5.
+#[test]
+fn share_wrap_signature_is_unchanged_by_the_dalek_upgrade() {
+    let wrapped = hex::decode("d459aa634c34f3fbc7e77aee7e4eab17fab5dc548c65bb23d2a5e4599ddebb6c3913de38b3d4a165611433cb1dc8c75a67298a7bbc3123c5b57ceca1650571af9de55412f823a4d8c4f48c92b1d6972c").unwrap();
+    let params = NoteShareWrapParams {
+        sender_user_id: "11111111-2222-3333-4444-555555555555".into(),
+        recipient_user_id: "66666666-7777-8888-9999-aaaaaaaaaaaa".into(),
+        item_id: "deadbeef-dead-beef-dead-beefdeadbeef".into(),
+        content_key_version: 0,
+        wrapped_key_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, wrapped),
+    };
+    let seed = hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
+    let sig = sign_note_share_wrap(seed, params.clone()).unwrap();
+    assert_eq!(sig, "837c23f94a6a2df40be2bedaa45df81fbcebcd79cc7b2f657d7c0a0c83fa511aee0eaa259cd6bf696d6812c45d7244742bfc7ba286bb0a8380a97b636fb55100");
+    let vk = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a".to_string();
+    assert!(verify_note_share_wrap(vk, sig, params).unwrap());
+}

@@ -15,8 +15,8 @@
 // You should have received a copy of the GNU General Public License
 // along with Pingolin Mobile SDK. If not, see <https://www.gnu.org/licenses/>.
 
-use crate::location_codec::{decode_location, encode_location};
-use crate::types::{AlertConditions, AlertEvaluationResult, BoundLocation, CircleCreationData, DeletionPseudonym, EncryptedData, EnvelopeEncryptedLocation, KeyChainLinkData, KeyPair, KdfParams, KeyRotationBundle, KeyStorageCallback, KeyStoreLoad, KeyStoreStatus, KeyWrap, Location, MemberKeyBundle, OpenedLocation, OpenedText, MemberKeyRotationEntry, MobileError, PersonalKeyVerdict, PinRecord, PublishablePersonalKey, PublishedCopyStatus, PinResult, PinState, PublishSessionKeyData, PseudonymPair, SessionEncryptedData, SignWrapParams, SigningKeyPair, StoredKeyData};
+use crate::location_codec::{as_written, decode_location, encode_location};
+use crate::types::{AlertConditions, AlertEvaluationResult, AvatarKeyWrap, AvatarSealed, BoundLocation, CircleCreationData, DeletionPseudonym, EncryptedData, EnvelopeEncryptedLocation, KeyChainLinkData, KeyPair, KdfParams, KeyRotationBundle, KeyStorageCallback, KeyStoreLoad, KeyStoreStatus, KeyWrap, Location, MemberKeyBundle, OpenedLocation, OpenedText, MemberKeyRotationEntry, MobileError, PersonalKeyVerdict, PinRecord, PublishablePersonalKey, PersonalCopySealAlonePlan, PublishedCopyStatus, PinResult, PinState, PublishSessionKeyData, KemKeyPublication, MlDsaKeyPublication, MlDsaPinState, PseudonymPair, SessionEncryptedData, SignWrapParams, SigningKeyPair, StoredKeyData};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
@@ -206,9 +206,24 @@ const DOMAIN_ROTATION_MEMBER_WRAP: &str = "pingolin.sig.v1.rotation_member_wrap"
 /// SAS (safety number) derivation key context.
 const SAS_CONTEXT_KEY: &str = "pingolin.sas.v1";
 
+/// Note's vault key v2 from the account's post-quantum root (Note web's
+/// `VAULT_V2_CONTEXT`).
+const NOTE_VAULT_V2_CONTEXT: &str = "pingolin.note.vault.v2";
+
+/// The key an earlier identity's root travels to the apps under, derived from
+/// the account's current root. The account portal derives it with the same
+/// context, under the same name:
+/// `PREVIOUS_IDENTITY_WRAP_CONTEXT`.
+const PREVIOUS_IDENTITY_WRAP_CONTEXT: &str = "pingolin.account.previous_identity_wrap.v1";
+
 /// Maximum circle key versions retained per circle. Older versions beyond
-/// this cap are dropped (Zeroize-wiped) on insert to bound memory usage.
-const MAX_CIRCLE_KEY_VERSIONS: usize = 5;
+/// this cap are dropped (Zeroize-wiped) when a newer one goes in, to bound
+/// memory usage. Generous on purpose: a member's name, a place and past
+/// locations stay sealed under the version in use when they were written, and
+/// what is dropped here doesn't open until the circle's records and links are
+/// read again (`import_refresh_records`). A circle's key moves on at least
+/// every two weeks, so this is years of versions in a couple of kilobytes.
+const MAX_CIRCLE_KEY_VERSIONS: usize = 64;
 
 /// The personal ("self") key lives under the nil UUID (the id the server keys
 /// it by and the only one a signature can bind), and track-android keeps a
@@ -540,7 +555,20 @@ fn merge_spellings(a: PinRecord, b: PinRecord) -> PinRecord {
     let last_verified_at = a.last_verified_at.max(b.last_verified_at);
     if a.sharing_pubkey_hex.eq_ignore_ascii_case(&b.sharing_pubkey_hex) && a.signing_pubkey_hex.eq_ignore_ascii_case(&b.signing_pubkey_hex) {
         let user_approved_change_at = a.user_approved_change_at.max(b.user_approved_change_at);
-        PinRecord { first_pinned_at, last_verified_at, user_approved_change_at, ..a }
+        // One ML-DSA key from the two, or none when they disagree: it is pinned again from the
+        // member's statement, which only their pinned signing key could have signed.
+        let mldsa_pubkey_hex = match (a.mldsa_pubkey_hex.clone(), b.mldsa_pubkey_hex) {
+            (Some(x), Some(y)) if !x.eq_ignore_ascii_case(&y) => None,
+            (x, y) => x.or(y),
+        };
+        // The X-Wing key the statement named goes with the ML-DSA key: none without it, and none
+        // when the two disagree.
+        let kem_pubkey_hex = match (a.kem_pubkey_hex.clone(), b.kem_pubkey_hex) {
+            _ if mldsa_pubkey_hex.is_none() => None,
+            (Some(x), Some(y)) if !x.eq_ignore_ascii_case(&y) => None,
+            (x, y) => x.or(y),
+        };
+        PinRecord { first_pinned_at, last_verified_at, user_approved_change_at, mldsa_pubkey_hex, kem_pubkey_hex, ..a }
     } else {
         PinRecord {
             sharing_pubkey_hex: "0".repeat(64),
@@ -548,6 +576,8 @@ fn merge_spellings(a: PinRecord, b: PinRecord) -> PinRecord {
             first_pinned_at,
             last_verified_at,
             user_approved_change_at: None,
+            mldsa_pubkey_hex: None,
+            kem_pubkey_hex: None,
         }
     }
 }
@@ -704,6 +734,8 @@ fn join_persisted_pins(
         first_pinned_at: at,
         last_verified_at: 0,
         user_approved_change_at: None,
+        mldsa_pubkey_hex: None,
+        kem_pubkey_hex: None,
     };
     let mut all = pins.clone();
     for (user_id, record) in identity {
@@ -738,10 +770,13 @@ fn join_persisted_pins(
     all
 }
 
-/// A pin record carries two 32-byte keys as 64 hex chars each.
+/// A pin record carries two 32-byte keys as 64 hex chars each, and an ML-DSA key as 3904 or none.
 fn pin_record_is_well_formed(record: &PinRecord) -> bool {
-    let is_key = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    is_key(&record.sharing_pubkey_hex) && is_key(&record.signing_pubkey_hex)
+    let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    is_hex(&record.sharing_pubkey_hex, 64)
+        && is_hex(&record.signing_pubkey_hex, 64)
+        && record.mldsa_pubkey_hex.as_deref().map_or(true, |k| is_hex(k, 3904))
+        && record.kem_pubkey_hex.as_deref().map_or(true, |k| is_hex(k, 2432))
 }
 
 /// Body of an `export_member_pins` blob.
@@ -790,6 +825,34 @@ struct CachedPasswordKey {
 ///
 /// Both fields are base64 exactly as `GET /api/v1/auth/previous-identities`
 /// returns them in `app_sealed_private_key`.
+/// A circle key sealed to a member's X-Wing key and this account's signature over the seal
+/// (post-quantum writer, `seal_circle_key_for_member`), both hex, for a request's `pq_wrap`
+/// and `pq_wrap_signature` beside the classical wrap. Public values: nothing here is secret.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CircleKeySeal {
+    pub pq_wrap_hex: String,
+    pub pq_wrap_signature_hex: String,
+    /// PQ-4 (docs security/post-quantum.md 7a): the signature's ML-DSA half, by this account's
+    /// ML-DSA key over the same digest, for the request's `pq_wrap_signature_mldsa`. None when
+    /// the key could not be derived.
+    #[uniffi(default = None)]
+    pub pq_wrap_signature_mldsa_hex: Option<String>,
+}
+
+/// Whether a Note share seal signature's ML-DSA half stands beside an Ed25519 half that
+/// verified over `digest`: no half, or no ML-DSA key pinned for the sharer, leaves the Ed25519
+/// half alone deciding; a half under a pinned key must verify over the same digest.
+fn note_seal_mldsa_half_stands(digest: &[u8], half_hex: Option<&str>, pinned_mldsa_hex: Option<&str>) -> bool {
+    let (Some(half), Some(pinned)) = (half_hex.filter(|h| !h.trim().is_empty()), pinned_mldsa_hex.filter(|k| !k.trim().is_empty()))
+    else {
+        return true;
+    };
+    let Some(key) = hex::decode(pinned.trim()).ok().and_then(|k| pingolin_crypto::pq_sig::MlDsaPublicKey::from_bytes(&k).ok()) else {
+        return false;
+    };
+    hex::decode(half.trim()).map_or(false, |half| key.verify(digest, &half))
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SealedPreviousIdentity {
     pub nonce: String,
@@ -860,6 +923,10 @@ pub struct CryptoManager {
     /// `None` until `import_signing_private_key` has been called.
     /// When `None`, `wrap_signature` outputs are empty strings (unsigned wraps).
     signing_keypair: Arc<RwLock<Option<SigningKey>>>,
+    /// The account's post-quantum root: derived from the master key at sign-in,
+    /// persisted with the other keys, dropped when another identity is
+    /// installed.
+    pq_root: Arc<RwLock<Option<Zeroizing<[u8; 32]>>>>,
     /// A stored signing seed that doesn't install (not base64, or not 32 or 64
     /// bytes), exactly as stored, with the X25519 public key of the identity
     /// whose store held it. While no seed is held, `persist_keys` writes it
@@ -875,6 +942,11 @@ pub struct CryptoManager {
     /// key, from the portal's v2 blob (see `import_previous_identities_v2`).
     /// Verify-only, and never persisted, like `previous_private_keys`.
     previous_signing_keys: Arc<RwLock<HashMap<[u8; 32], [u8; 32]>>>,
+    /// The post-quantum roots of identities recovered from before a password
+    /// reset (`import_previous_identity_roots`): each gives that identity's Note
+    /// vault key v2. Read-only fallbacks like `previous_private_keys`, and never
+    /// persisted.
+    previous_roots: Arc<RwLock<Vec<Zeroizing<[u8; 32]>>>>,
     /// TOFU-pinned member keys, keyed by `format!("{circle_id}:{user_id}")`.
     /// Persisted via StoredKeyData.pinned_keys_json.
     pinned_keys: Arc<RwLock<HashMap<String, PinRecord>>>,
@@ -935,6 +1007,7 @@ impl CryptoManager {
         Arc::new(Self {
             private_key: Arc::new(RwLock::new(None)),
             previous_private_keys: Arc::new(RwLock::new(Vec::new())),
+            previous_roots: Arc::new(RwLock::new(Vec::new())),
             previous_signing_keys: Arc::new(RwLock::new(HashMap::new())),
             public_key: Arc::new(RwLock::new(None)),
             circle_keys: Arc::new(RwLock::new(HashMap::new())),
@@ -946,6 +1019,7 @@ impl CryptoManager {
             password_key_cache: Arc::new(RwLock::new(None)),
             signing_keypair: Arc::new(RwLock::new(None)),
             unreadable_signing_seed: Arc::new(RwLock::new(None)),
+            pq_root: Arc::new(RwLock::new(None)),
             pinned_keys: Arc::new(RwLock::new(HashMap::new())),
             identity_pins: Arc::new(RwLock::new(HashMap::new())),
             unconfirmed_rotations: Arc::new(RwLock::new(HashMap::new())),
@@ -1308,11 +1382,19 @@ impl CryptoManager {
                 .map(|(seed, _)| seed.as_str().to_owned())
         });
 
+        let pq_root_b64 = self
+            .pq_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|root| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, root.as_slice()));
+
         storage.store_keys(StoredKeyData {
             private_key: private_key_base64,
             circle_keys_json,
             pinned_keys_json,
             signing_private_key_b64,
+            pq_root_b64,
         })?;
         // What is on disk is now exactly what we just wrote.
         self.load_state.store(LOAD_KNOWN, Ordering::Release);
@@ -1388,7 +1470,7 @@ impl CryptoManager {
 
     /// Generate a new X25519 keypair for the user
     pub fn generate_keypair(&self) -> KeyPair {
-        let secret = StaticSecret::random_from_rng(OsRng);
+        let secret = crate::os_rng::random_static_secret();
         let public = PublicKey::from(&secret);
 
         let mut private_bytes = secret.to_bytes();
@@ -1415,6 +1497,287 @@ impl CryptoManager {
     }
 
     /// Import a private key from base64
+    /// Derive the account's post-quantum root from its master key (base64,
+    /// 32 bytes), hold it and store it with the other keys (docs
+    /// security/post-quantum.md, section 4). Call at sign-in, after the master
+    /// key opened and after `import_private_key` (installing another identity
+    /// drops the root).
+    pub fn import_pq_root_from_master_key(&self, master_key_base64: String) -> Result<(), MobileError> {
+        let master = Zeroizing::new(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, master_key_base64.trim())
+                .map_err(|_| MobileError::InvalidKey)?,
+        );
+        let master: &[u8; 32] = master.as_slice().try_into().map_err(|_| MobileError::InvalidKey)?;
+        let root = pingolin_crypto::pq::derive_account_pq_root(master);
+        *self.pq_root.write().unwrap_or_else(|e| e.into_inner()) = Some(root);
+        // Stored now, like an imported signing key: an app that never calls
+        // persist_keys itself (iOS) keeps it too. With no private key yet the
+        // write fails and the root waits in memory for the next one.
+        if let Err(e) = self.persist_keys() {
+            tracing::warn!("Failed to persist keys after import_pq_root_from_master_key: {}", e);
+        }
+        Ok(())
+    }
+
+    /// Whether this device holds the account's post-quantum root.
+    pub fn has_pq_root(&self) -> bool {
+        self.pq_root.read().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// The root this device holds (base64), for an app that hands it to its
+    /// own web view the way it hands the vault key over (Note Android). None
+    /// without one.
+    pub fn pq_root_base64(&self) -> Option<String> {
+        self.pq_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|root| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, root.as_slice()))
+    }
+
+    /// Take a root the app kept itself (base64, 32 bytes), as
+    /// `import_pq_root_from_master_key` would have derived it.
+    pub fn import_pq_root(&self, root_base64: String) -> Result<(), MobileError> {
+        let bytes = Zeroizing::new(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, root_base64.trim())
+                .map_err(|_| MobileError::InvalidKey)?,
+        );
+        let root: [u8; 32] = bytes.as_slice().try_into().map_err(|_| MobileError::InvalidKey)?;
+        *self.pq_root.write().unwrap_or_else(|e| e.into_inner()) = Some(Zeroizing::new(root));
+        if let Err(e) = self.persist_keys() {
+            tracing::warn!("Failed to persist keys after import_pq_root: {}", e);
+        }
+        Ok(())
+    }
+
+    /// Note's vault key v2 (base64): `BLAKE3 derive_key("pingolin.note.vault.v2",
+    /// root)`, as Note web derives it. For the iOS key-bridge shell, which
+    /// hands vault keys to its web view but keeps the root. None without a root.
+    pub fn note_vault_key_v2_base64(&self) -> Option<String> {
+        let guard = self.pq_root.read().unwrap_or_else(|e| e.into_inner());
+        let root = guard.as_ref()?;
+        let v2 = Zeroizing::new(blake3::derive_key(NOTE_VAULT_V2_CONTEXT, root.as_slice()));
+        Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, v2.as_slice()))
+    }
+
+    /// The signed publication of the account's X-Wing key, the body of
+    /// `PUT /api/v1/auth/kem-key`. Needs the root, the sharing key and the
+    /// signing key; the server keeps the first key and answers 200 for the
+    /// same one, so every sign-in may send it.
+    pub fn account_kem_key_publication(&self, user_id: String) -> Result<KemKeyPublication, MobileError> {
+        let user_id = uuid::Uuid::parse_str(user_id.trim())
+            .map_err(|_| MobileError::InvalidInput("user_id is not a UUID".into()))?;
+        let kem = {
+            let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner());
+            let root = root
+                .as_ref()
+                .ok_or_else(|| MobileError::KeyNotFound("post-quantum root".into()))?;
+            pingolin_crypto::pq::derive_account_xwing_secret(root).public_key()
+        };
+        let sharing = self
+            .public_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| MobileError::KeyNotFound("sharing key".into()))?
+            .to_bytes();
+        let statement = pingolin_crypto::pq::account_kem_key_statement(user_id.as_bytes(), &sharing, &kem);
+        let signature = {
+            let signing = self.signing_keypair.read().unwrap_or_else(|e| e.into_inner());
+            let signing = signing
+                .as_ref()
+                .ok_or_else(|| MobileError::KeyNotFound("signing key".into()))?;
+            ed25519_dalek::Signer::sign(signing, &statement).to_bytes()
+        };
+        let b64 = |bytes: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+        Ok(KemKeyPublication {
+            kem_public_key: b64(kem.as_bytes()),
+            kem_key_signature: b64(&signature),
+        })
+    }
+
+    /// The signed publication of the account's ML-DSA-65 key, the body of
+    /// `PUT /api/v1/auth/mldsa-key` (post-quantum signatures, PQ-4; docs
+    /// security/post-quantum.md 7a): the key, derived from the root, and the
+    /// account statement (user id, sharing key, X-Wing key, ML-DSA key) signed
+    /// by the signing key and by the ML-DSA key. Send it after the X-Wing key's
+    /// publication: the statement names that key, and the server answers 409
+    /// without it. Otherwise as [`Self::account_kem_key_publication`]: the
+    /// server keeps the first key, so every sign-in may send it.
+    pub fn account_mldsa_key_publication(&self, user_id: String) -> Result<MlDsaKeyPublication, MobileError> {
+        let user_id = uuid::Uuid::parse_str(user_id.trim())
+            .map_err(|_| MobileError::InvalidInput("user_id is not a UUID".into()))?;
+        let (kem, mldsa_secret) = {
+            let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner());
+            let root = root
+                .as_ref()
+                .ok_or_else(|| MobileError::KeyNotFound("post-quantum root".into()))?;
+            (
+                pingolin_crypto::pq::derive_account_xwing_secret(root).public_key(),
+                pingolin_crypto::pq_sig::derive_account_mldsa_secret(root),
+            )
+        };
+        let mldsa = mldsa_secret
+            .public_key()
+            .map_err(|e| MobileError::CryptoError(format!("ML-DSA key: {e}")))?;
+        let sharing = self
+            .public_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| MobileError::KeyNotFound("sharing key".into()))?
+            .to_bytes();
+        let statement = pingolin_crypto::pq_sig::account_pq_keys_statement(user_id.as_bytes(), &sharing, &kem, &mldsa);
+        let ed25519 = {
+            let signing = self.signing_keypair.read().unwrap_or_else(|e| e.into_inner());
+            let signing = signing
+                .as_ref()
+                .ok_or_else(|| MobileError::KeyNotFound("signing key".into()))?;
+            ed25519_dalek::Signer::sign(signing, &statement).to_bytes()
+        };
+        let mldsa_signature = mldsa_secret
+            .sign(&statement)
+            .map_err(|e| MobileError::CryptoError(format!("ML-DSA signature: {e}")))?;
+        let b64 = |bytes: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+        Ok(MlDsaKeyPublication {
+            mldsa_public_key: b64(mldsa.as_bytes()),
+            pq_keys_signature: b64(&ed25519),
+            pq_keys_mldsa_signature: b64(&mldsa_signature),
+        })
+    }
+
+    /// Post-quantum reader (PQ-2; docs security/post-quantum.md, section 6): what a Note share's
+    /// X-Wing seal (`pq_wrapped_key` base64, `pq_wrap_signature` hex, served beside the classical
+    /// sealed box) says about `content_key`, the key that box opened to. "same": it verifies under
+    /// `signer_hex`, the sharer's PINNED signing key (the one the classical wrap verified under),
+    /// and opens with this account's X-Wing key to the same key. "another": it verifies and opens
+    /// to another key, a tampered row to refuse like a bad signature. "aside": anything missing,
+    /// no root here, or it does not verify or open; the classical box stays the source of truth.
+    /// Note web's checkNoteShareXWingSeal, for the iOS shell's key bridge and the phones' readers.
+    ///
+    /// PQ-4 (docs security/post-quantum.md 7a): `pq_wrap_signature_mldsa_hex` is the ML-DSA half of
+    /// the seal's signature (`pq_wrap_signature_mldsa`, hex) and `signer_mldsa_pubkey_hex` the
+    /// sharer's ML-DSA key as the app PINNED it beside their classical keys (never a served one).
+    /// With both, the seal verifies only if both halves do over the same digest; with either
+    /// missing, the Ed25519 half decides, as before.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None, signer_mldsa_pubkey_hex = None))]
+    pub fn check_note_share_seal(
+        &self,
+        content_key: Vec<u8>,
+        seal_base64: String,
+        signature_hex: String,
+        signer_hex: String,
+        sender_user_id: String,
+        recipient_user_id: String,
+        item_id: String,
+        generation: u32,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+        signer_mldsa_pubkey_hex: Option<String>,
+    ) -> String {
+        let content_key = Zeroizing::new(content_key);
+        let verdict = (|| -> Option<&'static str> {
+            use pingolin_crypto::pq_note_share::{note_share_xwing_signature_digest, open_note_content_key};
+            if content_key.len() != 32 {
+                return None;
+            }
+            let seal = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, seal_base64.trim()).ok()?;
+            let signature: [u8; 64] = hex::decode(signature_hex.trim()).ok()?.try_into().ok()?;
+            let signer: [u8; 32] = hex::decode(signer_hex.trim()).ok()?.try_into().ok()?;
+            let signer = VerifyingKey::from_bytes(&signer).ok()?;
+            let sender = uuid_to_16_bytes(&sender_user_id).ok()?;
+            let recipient = uuid_to_16_bytes(&recipient_user_id).ok()?;
+            let item = uuid_to_16_bytes(&item_id).ok()?;
+            let secret = {
+                let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner());
+                pingolin_crypto::pq::derive_account_xwing_secret(root.as_ref()?)
+            };
+            let digest = note_share_xwing_signature_digest(&sender, &recipient, &item, generation, &seal, &secret.public_key());
+            signer.verify_strict(&digest, &Signature::from_bytes(&signature)).ok()?;
+            if !note_seal_mldsa_half_stands(&digest, pq_wrap_signature_mldsa_hex.as_deref(), signer_mldsa_pubkey_hex.as_deref()) {
+                return None;
+            }
+            let opened = open_note_content_key(&secret, &seal, &item, generation, &recipient).ok()?;
+            Some(if ct_eq(opened.as_slice(), content_key.as_slice()) { "same" } else { "another" })
+        })();
+        verdict.unwrap_or("aside").to_string()
+    }
+
+    /// PQ-4 writer (docs security/post-quantum.md 7a): the ML-DSA half (hex, 3309 bytes) of a
+    /// Note share seal's signature, for the request's `pq_wrap_signature_mldsa`: this account's
+    /// ML-DSA-65 signature, by the key its root gives, over the same digest the Ed25519 half signs
+    /// (`note_share_xwing_signature_digest` of the seal, `seal_base64`, made for the recipient's
+    /// X-Wing key `recipient_kem_pubkey_hex`). The seal itself comes from note-collab-sdk's
+    /// `seal_note_share_content_key`. None without the root, or on any malformed input: the
+    /// seal then goes with its Ed25519 half alone, as before PQ-4.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_share_seal_mldsa_half(
+        &self,
+        seal_base64: String,
+        sender_user_id: String,
+        recipient_user_id: String,
+        item_id: String,
+        generation: u32,
+        recipient_kem_pubkey_hex: String,
+    ) -> Option<String> {
+        use pingolin_crypto::pq_note_share::note_share_xwing_signature_digest;
+        let seal = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, seal_base64.trim()).ok()?;
+        let kem = pingolin_crypto::pq::XWingPublicKey::from_slice(&hex::decode(recipient_kem_pubkey_hex.trim()).ok()?).ok()?;
+        let sender = uuid_to_16_bytes(&sender_user_id).ok()?;
+        let recipient = uuid_to_16_bytes(&recipient_user_id).ok()?;
+        let item = uuid_to_16_bytes(&item_id).ok()?;
+        let digest = note_share_xwing_signature_digest(&sender, &recipient, &item, generation, &seal, &kem);
+        let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
+        let half = pingolin_crypto::pq_sig::derive_account_mldsa_secret(&root).sign(&digest).ok()?;
+        Some(hex::encode(half))
+    }
+
+    /// Seals alone (docs security/post-quantum.md 5b): the content key a Note share's X-Wing
+    /// seal holds when the share carries no classical box, if the seal verifies under
+    /// `signer_hex` (the sharer's PINNED signing key, as a box's signature must) and opens with
+    /// this account's root, or, for a share sealed before an email reset, with an earlier
+    /// identity's root restored here (`import_previous_identity_roots`), current root first.
+    /// None for anything else: the app treats the share as one it cannot open yet. The seal
+    /// signature's ML-DSA half (PQ-4) is checked as in [`Self::check_note_share_seal`].
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None, signer_mldsa_pubkey_hex = None))]
+    pub fn open_note_share_seal(
+        &self,
+        seal_base64: String,
+        signature_hex: String,
+        signer_hex: String,
+        sender_user_id: String,
+        recipient_user_id: String,
+        item_id: String,
+        generation: u32,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+        signer_mldsa_pubkey_hex: Option<String>,
+    ) -> Option<Vec<u8>> {
+        use pingolin_crypto::pq_note_share::{note_share_xwing_signature_digest, open_note_content_key};
+        let seal = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, seal_base64.trim()).ok()?;
+        let signature: [u8; 64] = hex::decode(signature_hex.trim()).ok()?.try_into().ok()?;
+        let signature = Signature::from_bytes(&signature);
+        let signer: [u8; 32] = hex::decode(signer_hex.trim()).ok()?.try_into().ok()?;
+        let signer = VerifyingKey::from_bytes(&signer).ok()?;
+        let sender = uuid_to_16_bytes(&sender_user_id).ok()?;
+        let recipient = uuid_to_16_bytes(&recipient_user_id).ok()?;
+        let item = uuid_to_16_bytes(&item_id).ok()?;
+        let roots: Vec<Zeroizing<[u8; 32]>> = {
+            let current = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref().cloned();
+            let earlier = self.previous_roots.read().unwrap_or_else(|e| e.into_inner()).clone();
+            current.into_iter().chain(earlier).collect()
+        };
+        roots.iter().find_map(|root| {
+            let secret = pingolin_crypto::pq::derive_account_xwing_secret(root);
+            let digest = note_share_xwing_signature_digest(&sender, &recipient, &item, generation, &seal, &secret.public_key());
+            signer.verify_strict(&digest, &signature).ok()?;
+            if !note_seal_mldsa_half_stands(&digest, pq_wrap_signature_mldsa_hex.as_deref(), signer_mldsa_pubkey_hex.as_deref()) {
+                return None;
+            }
+            let opened = open_note_content_key(&secret, &seal, &item, generation, &recipient).ok()?;
+            Some(opened.to_vec())
+        })
+    }
+
+
     pub fn import_private_key(&self, private_key_base64: String) -> Result<(), MobileError> {
         self.install_private_key(&private_key_base64)?;
 
@@ -1517,17 +1880,82 @@ impl CryptoManager {
     /// take a vault key — this slots in beside them instead of duplicating each.
     pub fn previous_vault_keys(&self) -> Vec<String> {
         use base64::Engine as _;
-        let guard = self
-            .previous_private_keys
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .map(|k| {
-                let vault = blake2b_keyed_32(k.to_bytes().as_ref(), b"pingolin-note-vault");
-                base64::engine::general_purpose::STANDARD.encode(vault)
-            })
-            .collect()
+        let mut keys: Vec<String> = {
+            let guard = self
+                .previous_private_keys
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|k| {
+                    let vault = blake2b_keyed_32(k.to_bytes().as_ref(), b"pingolin-note-vault");
+                    base64::engine::general_purpose::STANDARD.encode(vault)
+                })
+                .collect()
+        };
+        // Then each recovered identity's vault key v2, from its root
+        // (`import_previous_identity_roots`): what that identity wrote under v2.
+        let roots = self.previous_roots.read().unwrap_or_else(|e| e.into_inner());
+        for root in roots.iter() {
+            let v2 = Zeroizing::new(blake3::derive_key(NOTE_VAULT_V2_CONTEXT, root.as_slice()));
+            let encoded = base64::engine::general_purpose::STANDARD.encode(v2.as_slice());
+            if !keys.contains(&encoded) {
+                keys.push(encoded);
+            }
+        }
+        keys
+    }
+
+    /// Take in the post-quantum roots of identities recovered from before a
+    /// password reset (docs security/post-quantum.md 6, "Previous identities: an
+    /// earlier identity's root"). Pass, per identity, the blob from
+    /// `GET /api/v1/auth/previous-identities` `app_sealed_pq_root` exactly as
+    /// received. The account portal seals each one at the restore under
+    ///
+    /// ```text
+    /// wrap = BLAKE3 derive_key("pingolin.account.previous_identity_wrap.v1", current root)
+    /// ```
+    ///
+    /// (never under the X25519-derived wrap of `import_previous_identities`), so
+    /// this needs the account's root: `KeyNotFound` without one, as
+    /// `import_previous_identities` without a private key. Each root that opens
+    /// adds its identity's Note vault key v2 to `previous_vault_keys`; a blob
+    /// sealed under a root since replaced opens nothing and is skipped.
+    ///
+    /// Replaces the roots held before, so pass every identity's. Returns how
+    /// many opened.
+    pub fn import_previous_identity_roots(
+        &self,
+        sealed: Vec<SealedPreviousIdentity>,
+    ) -> Result<u32, MobileError> {
+        let wrap = {
+            let guard = self.pq_root.read().unwrap_or_else(|e| e.into_inner());
+            let root = guard.as_ref().ok_or(MobileError::KeyNotFound(
+                "no post-quantum root loaded; cannot open a recovered identity's root".into(),
+            ))?;
+            Zeroizing::new(blake3::derive_key(PREVIOUS_IDENTITY_WRAP_CONTEXT, root.as_slice()))
+        };
+        let mut opened: Vec<Zeroizing<[u8; 32]>> = Vec::new();
+        for blob in sealed {
+            let Ok(plain) = open_secretbox(&blob.ciphertext, &blob.nonce, wrap.as_slice()) else {
+                tracing::debug!("import_previous_identity_roots: skipping a blob we cannot open");
+                continue;
+            };
+            let plain = Zeroizing::new(plain);
+            let Ok(root) = <[u8; 32]>::try_from(plain.as_slice()) else {
+                continue;
+            };
+            let root = Zeroizing::new(root);
+            if !opened.iter().any(|held| held.as_slice() == root.as_slice()) {
+                opened.push(root);
+            }
+        }
+        let count = opened.len() as u32;
+        *self.previous_roots.write().unwrap_or_else(|e| e.into_inner()) = opened;
+        if count > 0 {
+            tracing::info!("{} recovered pre-reset root(s) available", count);
+        }
+        Ok(count)
     }
 
     /// Take in identities recovered from before a password reset, with the
@@ -1704,6 +2132,29 @@ impl CryptoManager {
             .any(|held| ct_eq(held, &key))
     }
 
+    /// [`Self::personal_copy_superseded_by_reset`] for a published personal copy that is an
+    /// X-Wing seal alone (post-quantum, 5b): no personal key in use here, the seal does not open
+    /// with this device's root, and an earlier identity's root restored here opens it to a key
+    /// held here retired (as `store_circle_key_with_seal` stored it). The app then mints a new
+    /// personal key over it, as for a classical copy.
+    pub fn personal_copy_superseded_by_reset_from_seal(&self, pq_wrap_hex: String, user_id: String, key_version: i32) -> bool {
+        if self.personal_key_in_use().is_some() {
+            return false;
+        }
+        if self.open_xwing_seal_on_trust(&pq_wrap_hex, &user_id, PERSONAL_KEY_ID, key_version).is_some() {
+            return false;
+        }
+        let Some((key, _, _)) = self.open_xwing_seal_with_earlier_root(&pq_wrap_hex, &user_id, PERSONAL_KEY_ID, key_version) else {
+            return false;
+        };
+        let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
+        [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT]
+            .iter()
+            .filter_map(|slot| keys.get(&CircleKey::of(slot)))
+            .flat_map(|versions| versions.values())
+            .any(|held| ct_eq(held, &key[..]))
+    }
+
     /// How many recovered identities are loaded. For a client that wants to tell
     /// the user why older data became readable again.
     pub fn previous_identity_count(&self) -> u32 {
@@ -1762,6 +2213,208 @@ impl CryptoManager {
             wrap_signature_hex,
             sender_signing_pubkey_hex,
             false,
+            None,
+        )
+    }
+
+    /// Post-quantum writer (PQ-3; docs security/post-quantum.md, section 6a): circle
+    /// `circle_id`'s key at `key_version` (the active one for a delivery, a rotation's new
+    /// one once prepared) sealed to a member's X-Wing key, with this account's signature over
+    /// the seal under `domain` + ".xwing" (`domain` is the classical wrap's: the rotation or
+    /// the member domain), to send beside the classical wrap as `pq_wrap`/`pq_wrap_signature`.
+    ///
+    /// Only to a key the member published: their account statement over it must verify under
+    /// `recipient_signing_pubkey_hex`, the signing key this device CONFIRMED for them, and name
+    /// `recipient_sharing_pubkey_hex`, the sharing key it confirmed. A key the server alone
+    /// vouches for is never sealed to. This account's own copy (recipient = sender) is sealed
+    /// to the key its root gives. Ok(None) when anything is missing or does not verify: the
+    /// classical wrap then goes alone, as before. A personal key slot is refused (an error):
+    /// the personal key is never sealed to anyone.
+    pub fn seal_circle_key_for_member(
+        &self,
+        circle_id: String,
+        key_version: i32,
+        sender_user_id: String,
+        recipient_user_id: String,
+        domain: String,
+        recipient_sharing_pubkey_hex: Option<String>,
+        recipient_signing_pubkey_hex: Option<String>,
+        recipient_kem_pubkey_hex: Option<String>,
+        kem_statement_signature_hex: Option<String>,
+    ) -> Result<Option<CircleKeySeal>, MobileError> {
+        if names_a_personal_slot(&circle_id) {
+            return Err(MobileError::InvalidInput("a personal key slot is no circle: it is never sealed to a member".to_string()));
+        }
+        Ok((|| -> Option<CircleKeySeal> {
+        use pingolin_crypto::pq::{account_kem_key_statement, derive_account_xwing_secret, XWingPublicKey};
+        use pingolin_crypto::pq_wrap::{
+            seal_circle_key, xwing_wrap_signature_digest, CIRCLE_KEY_WRAP_XWING_CONTEXT,
+            DOMAIN_CIRCLE_MEMBER_WRAP_XWING, DOMAIN_ROTATION_MEMBER_WRAP_XWING,
+        };
+        let xwing_domain = match domain.as_str() {
+            "pingolin.sig.v1.rotation_member_wrap" => DOMAIN_ROTATION_MEMBER_WRAP_XWING,
+            "pingolin.sig.v1.circle_member_wrap" => DOMAIN_CIRCLE_MEMBER_WRAP_XWING,
+            _ => return None,
+        };
+        let sender = uuid_to_16_bytes(&sender_user_id).ok()?;
+        let recipient = uuid_to_16_bytes(&recipient_user_id).ok()?;
+        let circle = uuid_to_16_bytes(&circle_id).ok()?;
+        let version = u32::try_from(key_version).ok()?;
+        let key: [u8; 32] = self.get_circle_key_version(&circle_id, key_version).ok()?.as_slice().try_into().ok()?;
+        let key = Zeroizing::new(key);
+        // The root signs the ML-DSA half; a seal to a member needs no root otherwise.
+        let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref().cloned();
+        let kem = if sender == recipient {
+            derive_account_xwing_secret(root.as_ref()?).public_key()
+        } else {
+            let kem = XWingPublicKey::from_slice(&hex::decode(recipient_kem_pubkey_hex?).ok()?).ok()?;
+            let sharing: [u8; 32] = hex::decode(recipient_sharing_pubkey_hex?).ok()?.try_into().ok()?;
+            let signer: [u8; 32] = hex::decode(recipient_signing_pubkey_hex?).ok()?.try_into().ok()?;
+            // The account's key statements: once the member's account statement, signed by
+            // both halves, named their X-Wing key here, only that key; the KEM statement below is
+            // Ed25519 alone.
+            if let Some(pinned) = self.pinned_kem_key_with(&circle_id, &recipient_user_id, &hex::encode(signer)) {
+                if !pinned.eq_ignore_ascii_case(&hex::encode(kem.as_bytes())) {
+                    tracing::warn!("seal_circle_key_for_member: the member's X-Wing key is not the one their account statement named; no seal");
+                    return None;
+                }
+            }
+            let signer = VerifyingKey::from_bytes(&signer).ok()?;
+            let statement_signature: [u8; 64] = hex::decode(kem_statement_signature_hex?).ok()?.try_into().ok()?;
+            let statement = account_kem_key_statement(&recipient, &sharing, &kem);
+            if signer.verify_strict(&statement, &Signature::from_bytes(&statement_signature)).is_err() {
+                tracing::warn!("seal_circle_key_for_member: the member's X-Wing key is not signed by the key confirmed for them; no seal");
+                return None;
+            }
+            kem
+        };
+        let seal = seal_circle_key(&kem, &key, CIRCLE_KEY_WRAP_XWING_CONTEXT, &circle, version, &recipient).ok()?;
+        let digest = xwing_wrap_signature_digest(xwing_domain, &sender, &recipient, Some(&circle), None, version, &seal, &kem);
+        let signature = {
+            let signing = self.signing_keypair.read().unwrap_or_else(|e| e.into_inner());
+            signing.as_ref()?.sign(&digest)
+        };
+        Some(CircleKeySeal {
+            pq_wrap_hex: hex::encode(&seal),
+            pq_wrap_signature_hex: hex::encode(signature.to_bytes()),
+            pq_wrap_signature_mldsa_hex: root.as_ref().and_then(|root| Self::mldsa_half(root, &digest)),
+        })
+        })())
+    }
+
+    /// [`Self::store_circle_key`], with the same key sealed to this account's
+    /// X-Wing key and the signer's signature over it, as GET /circles and GET
+    /// /circles/keys serve them beside the classical wrap (`pq_wrap`,
+    /// `pq_wrap_signature`; post-quantum, docs security/post-quantum.md,
+    /// section 6a). With the account root held, the seal is checked under the
+    /// signer the classical wrap verified under and must hold the same key:
+    /// another key is a tampered row, refused (`SignatureInvalid`). A seal that
+    /// does not verify or open is set aside: the classical wrap stays the
+    /// source of truth for now. Without a seal this is `store_circle_key`.
+    ///
+    /// `pq_wrap_signature_mldsa_hex` (post-quantum signatures, PQ-4): the ML-DSA half of the
+    /// seal's signature, as served. When the signer's ML-DSA key is known here (ours for our
+    /// own copy, else the one pinned for them, `pinned_mldsa_key`), the seal verifies only if
+    /// both halves do; when none is known, the half is not checked.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None))]
+    pub fn store_circle_key_with_seal(
+        &self,
+        circle_id: String,
+        encrypted_key: String,
+        sender_public_key: String,
+        key_version: i32,
+        sender_user_id: String,
+        recipient_user_id: String,
+        wrap_signature_hex: Option<String>,
+        sender_signing_pubkey_hex: Option<String>,
+        pq_wrap_hex: Option<String>,
+        pq_wrap_signature_hex: Option<String>,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+    ) -> Result<(), MobileError> {
+        self.store_circle_key_inner(
+            circle_id,
+            encrypted_key,
+            sender_public_key,
+            key_version,
+            sender_user_id,
+            recipient_user_id,
+            wrap_signature_hex,
+            sender_signing_pubkey_hex,
+            false,
+            pq_wrap_hex.zip(pq_wrap_signature_hex).map(|(seal, signature)| (seal, signature, pq_wrap_signature_mldsa_hex)),
+        )
+    }
+
+    /// [`Self::store_first_circle_key`] for a first key that comes as an X-Wing seal alone
+    /// (post-quantum, docs security/post-quantum.md 5b): refused unless the seal's signature
+    /// verifies under `confirmed_sender_signing_pubkey_hex`, the confirmed sender's PINNED signing
+    /// key (ours for our own copy), it opens with this device's root, and, when
+    /// `sealed_circle_name` is given, the key opens the circle's name. On any refusal nothing is
+    /// stored and the app asks for a fresh copy. `pq_wrap_signature_mldsa_hex`: the seal
+    /// signature's ML-DSA half, checked as in [`Self::store_circle_key_with_seal`].
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None))]
+    pub fn store_first_circle_key_from_seal(
+        &self,
+        circle_id: String,
+        key_version: i32,
+        sender_user_id: String,
+        recipient_user_id: String,
+        pq_wrap_hex: String,
+        pq_wrap_signature_hex: String,
+        confirmed_sender_signing_pubkey_hex: String,
+        sealed_circle_name: Option<EncryptedData>,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+    ) -> Result<(), MobileError> {
+        if names_a_personal_slot(&circle_id) {
+            return Err(MobileError::InvalidInput("the personal key has no first key to take".to_string()));
+        }
+        if self.has_circle_key(circle_id.clone()) {
+            return Err(MobileError::InvalidInput(format!(
+                "this device already holds a key for circle {circle_id}; use store_circle_key_with_seal"
+            )));
+        }
+        if !(1..=1_000_000).contains(&key_version) {
+            return Err(MobileError::InvalidInput(format!("implausible circle key version: {key_version}")));
+        }
+        if pq_wrap_hex.is_empty() || pq_wrap_signature_hex.is_empty() || sender_user_id.is_empty() || recipient_user_id.is_empty() {
+            tracing::warn!("store_first_circle_key_from_seal: no seal for circle {} v{} — refusing", circle_id, key_version);
+            return Err(MobileError::SignatureInvalid);
+        }
+        let Some(key) = self.open_xwing_wrap(
+            &pq_wrap_hex, &pq_wrap_signature_hex, pq_wrap_signature_mldsa_hex.as_deref(),
+            Some(&confirmed_sender_signing_pubkey_hex), &sender_user_id, &recipient_user_id, &circle_id, key_version,
+        ) else {
+            tracing::warn!(
+                "store_first_circle_key_from_seal: first key for circle {} v{} is not a seal the confirmed sender signed that opens here — refusing",
+                circle_id, key_version
+            );
+            return Err(MobileError::SignatureInvalid);
+        };
+        if let Some(sealed) = &sealed_circle_name {
+            if !key_opens_circle_name(&key[..], &circle_id, sealed) {
+                tracing::warn!(
+                    "store_first_circle_key_from_seal: first key for circle {} v{} does not open the circle's name — refusing",
+                    circle_id, key_version
+                );
+                return Err(MobileError::DecryptionFailed);
+            }
+        }
+        // Stored through the path every copy takes, which checks the seal again under this
+        // circle's pin for the sender when there is one, else under the confirmed key.
+        self.store_circle_key_with_seal(
+            circle_id,
+            String::new(),
+            String::new(),
+            key_version,
+            sender_user_id,
+            recipient_user_id,
+            None,
+            Some(confirmed_sender_signing_pubkey_hex),
+            Some(pq_wrap_hex),
+            Some(pq_wrap_signature_hex),
+            pq_wrap_signature_mldsa_hex,
         )
     }
 
@@ -1927,6 +2580,7 @@ impl CryptoManager {
             wrap_signature_hex,
             None,
             true,
+            None,
         )?;
         self.personal_provenance.write().unwrap_or_else(|e| e.into_inner()).last_adoption =
             Some(current_unix_secs());
@@ -2034,6 +2688,7 @@ impl CryptoManager {
         )?;
         let symmetric = pingolin_crypto::keys::SymmetricKey::try_from_slice(&key)
             .map_err(|e| MobileError::CryptoError(format!("Invalid personal key: {}", e)))?;
+        let seal = self.seal_personal_copy(&user_id, key_version, &key);
         Ok(PublishablePersonalKey {
             encrypted_key: EncryptedData {
                 nonce: hex::encode(nonce),
@@ -2043,6 +2698,9 @@ impl CryptoManager {
             key_version,
             wrap_signature,
             user_pseudonym: pingolin_crypto::privacy::derive_user_pseudonym(&symmetric, &user_id),
+            pq_wrap_hex: seal.as_ref().map(|(s, _, _)| s.clone()),
+            pq_wrap_signature_hex: seal.as_ref().map(|(_, g, _)| g.clone()),
+            pq_wrap_signature_mldsa_hex: seal.and_then(|(_, _, half)| half),
         })
     }
 
@@ -2113,6 +2771,222 @@ impl CryptoManager {
 
     /// Whether the personal key in use here was taken on trust: such a key
     /// is never published or signed here, so skip republishing it.
+    /// [`Self::check_personal_key_adoption`] for a published personal copy that is an X-Wing
+    /// seal alone (post-quantum, docs security/post-quantum.md 5b): the seal must be signed by
+    /// this account's own signing key and open with the root; every other check as for a wrap.
+    ///
+    /// `pq_wrap_signature_mldsa_hex` (PQ-4): the seal signature's ML-DSA half, which must verify
+    /// under this account's own ML-DSA key when present.
+    #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None))]
+    pub fn check_personal_key_adoption_from_seal(
+        &self,
+        user_id: String,
+        pq_wrap_hex: String,
+        pq_wrap_signature_hex: String,
+        key_version: i32,
+        recorded_pseudonym: String,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+    ) -> PersonalKeyVerdict {
+        self.personal_key_verdict_from_seal(
+            &user_id,
+            &pq_wrap_hex,
+            &pq_wrap_signature_hex,
+            pq_wrap_signature_mldsa_hex.as_deref(),
+            key_version,
+            &recorded_pseudonym,
+        )
+    }
+
+    /// [`Self::adopt_personal_key`] for a published personal copy that is an X-Wing seal alone
+    /// (5b): stored only on `Adopt`, through the path every copy takes, retiring the key held.
+    /// `pq_wrap_signature_mldsa_hex`: as in [`Self::check_personal_key_adoption_from_seal`].
+    #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None))]
+    pub fn adopt_personal_key_from_seal(
+        &self,
+        user_id: String,
+        pq_wrap_hex: String,
+        pq_wrap_signature_hex: String,
+        key_version: i32,
+        recorded_pseudonym: String,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+    ) -> Result<PersonalKeyVerdict, MobileError> {
+        let verdict = self.personal_key_verdict_from_seal(
+            &user_id,
+            &pq_wrap_hex,
+            &pq_wrap_signature_hex,
+            pq_wrap_signature_mldsa_hex.as_deref(),
+            key_version,
+            &recorded_pseudonym,
+        );
+        if verdict != PersonalKeyVerdict::Adopt {
+            return Ok(verdict);
+        }
+        self.store_circle_key_inner(
+            PERSONAL_KEY_ID.to_string(),
+            String::new(),
+            String::new(),
+            key_version,
+            user_id.clone(),
+            user_id.clone(),
+            None,
+            None,
+            true,
+            Some((pq_wrap_hex, pq_wrap_signature_hex, pq_wrap_signature_mldsa_hex)),
+        )?;
+        self.personal_provenance.write().unwrap_or_else(|e| e.into_inner()).last_adoption =
+            Some(current_unix_secs());
+        if let Err(e) = self.persist_keys() {
+            tracing::warn!("Failed to persist keys after adopting the personal key: {}", e);
+        }
+        let in_use = self
+            .derive_user_pseudonym(PERSONAL_KEY_ID.to_string(), user_id)
+            .map(|p| p.eq_ignore_ascii_case(recorded_pseudonym.trim()))
+            .unwrap_or(false);
+        if !in_use {
+            return Err(MobileError::CryptoError("the adopted personal key is not the one in use".to_string()));
+        }
+        tracing::info!("adopt_personal_key_from_seal: adopted the server's sealed copy of the personal key (v{})", key_version);
+        Ok(PersonalKeyVerdict::Adopt)
+    }
+
+    /// [`Self::check_published_personal_copy`] for a published personal copy that is an X-Wing
+    /// seal alone (5b): does it open with the root to the key in use here, signed by this account?
+    /// A seal signature's ML-DSA half (PQ-4) that does not verify under this account's own
+    /// ML-DSA key counts as no signature: the copy is republished.
+    #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None))]
+    pub fn check_published_personal_copy_from_seal(
+        &self,
+        user_id: String,
+        pq_wrap_hex: String,
+        pq_wrap_signature_hex: Option<String>,
+        key_version: i32,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+    ) -> PublishedCopyStatus {
+        use PublishedCopyStatus as P;
+        if user_id.is_empty() || !(1..=1_000_000).contains(&key_version) || pq_wrap_hex.is_empty() {
+            return P::Malformed;
+        }
+        let Some(in_use) = self.personal_key_in_use() else {
+            return P::NoKeyHere;
+        };
+        let Some(opened) = self.open_xwing_seal_on_trust(&pq_wrap_hex, &user_id, PERSONAL_KEY_ID, key_version) else {
+            return P::CannotOpen;
+        };
+        if !ct_eq(&opened[..], &in_use) {
+            return P::OpensToDifferentKey;
+        }
+        let Ok(own_signing_hex) = self.signing_public_key_hex() else {
+            return P::NoSigningKey;
+        };
+        let signature = pq_wrap_signature_hex.unwrap_or_default();
+        if signature.is_empty()
+            || !self.xwing_seal_signed_by(
+                &pq_wrap_hex,
+                &signature,
+                pq_wrap_signature_mldsa_hex.as_deref(),
+                &own_signing_hex,
+                &user_id,
+                &user_id,
+                PERSONAL_KEY_ID,
+                key_version,
+            )
+        {
+            return P::Unsigned;
+        }
+        P::Opens
+    }
+
+    /// [`PersonalCopySealAlonePlan`] for one of this account's personal copies as served: the
+    /// wrap (`encrypted_key` = nonce ‖ ciphertext in hex, `sender_public_key` its ephemeral key,
+    /// `wrap_signature_hex`) and the seal beside it, if any. Stores nothing.
+    pub fn personal_copy_seal_alone_plan(
+        &self,
+        user_id: String,
+        encrypted_key: String,
+        sender_public_key: String,
+        key_version: i32,
+        wrap_signature_hex: Option<String>,
+        pq_wrap_hex: Option<String>,
+        pq_wrap_signature_hex: Option<String>,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+    ) -> PersonalCopySealAlonePlan {
+        use PersonalCopySealAlonePlan as P;
+        if user_id.is_empty() || !(1..=1_000_000).contains(&key_version) {
+            return P::Keep;
+        }
+        let (Ok(sender), Ok(encrypted)) = (decode_flexible(&sender_public_key), hex::decode(&encrypted_key)) else {
+            return P::Keep;
+        };
+        if sender.len() != 32 || encrypted.len() < 24 {
+            return P::Keep;
+        }
+        let (nonce, ciphertext) = encrypted.split_at(24);
+        let Ok(own_signing_hex) = self.signing_public_key_hex() else {
+            return P::Keep;
+        };
+        // Current identity only, as for the published copy's check.
+        let Ok(key) = self.open_circle_key_wrap(&sender, nonce, ciphertext, false) else {
+            return P::Keep;
+        };
+        let opens_to_key = |seal_hex: &str| {
+            self.open_xwing_seal_on_trust(seal_hex, &user_id, PERSONAL_KEY_ID, key_version)
+                .is_some_and(|opened| ct_eq(&opened[..], &key))
+        };
+        let own_seal = |seal_hex: &str, signature_hex: &str, mldsa_hex: Option<&str>| {
+            self.xwing_seal_signed_by(
+                seal_hex,
+                signature_hex,
+                mldsa_hex,
+                &own_signing_hex,
+                &user_id,
+                &user_id,
+                PERSONAL_KEY_ID,
+                key_version,
+            )
+        };
+        let seal = pq_wrap_hex.filter(|s| !s.is_empty());
+        let seal_signature = pq_wrap_signature_hex.filter(|s| !s.is_empty());
+        match (seal, seal_signature) {
+            (Some(seal), Some(signature)) => {
+                if opens_to_key(&seal) && own_seal(&seal, &signature, pq_wrap_signature_mldsa_hex.as_deref()) {
+                    P::Drop
+                } else {
+                    P::Keep
+                }
+            }
+            (None, None) => {
+                // A key this account never vouched for is not sealed and signed now.
+                let signature = wrap_signature_hex.unwrap_or_default();
+                let signed = !signature.is_empty()
+                    && matches!(
+                        self.wrap_sig_verifies_either_domain(
+                            &own_signing_hex,
+                            &signature,
+                            &user_id,
+                            &user_id,
+                            PERSONAL_KEY_ID,
+                            key_version as u32,
+                            &hex::encode(&sender),
+                            &hex::encode(nonce),
+                            &hex::encode(ciphertext),
+                        ),
+                        Ok(true)
+                    );
+                if !signed {
+                    return P::Keep;
+                }
+                let Some((seal, signature, half)) = self.seal_personal_copy(&user_id, key_version, &key) else {
+                    return P::Keep;
+                };
+                if !opens_to_key(&seal) || !own_seal(&seal, &signature, half.as_deref()) {
+                    return P::Keep;
+                }
+                P::Seal { pq_wrap_hex: seal, pq_wrap_signature_hex: signature, pq_wrap_signature_mldsa_hex: half }
+            }
+            _ => P::Keep,
+        }
+    }
+
     pub fn personal_key_taken_on_trust(&self) -> bool {
         self.personal_key_in_use().map_or(false, |key| self.is_taken_on_trust(&key))
     }
@@ -2695,6 +3569,181 @@ impl CryptoManager {
             Err(_) => decrypt_raw_bytes_aad(&place_key, &encrypted_data, AAD_PLACE_FIELD)?,
         };
         String::from_utf8(bytes).map_err(|_| MobileError::DecryptionFailed)
+    }
+
+    // ========================================================================
+    // Profile pictures (avatars)
+    //
+    // Each picture has its own random 256-bit avatar key and its own id. The
+    // picture is sealed once under that key; the key is wrapped under each
+    // circle's key in use, for that circle's members, and under the account's
+    // personal key, for the owner. The server stores ciphertext only.
+    //
+    // The AADs (`avatar_*_aad`) bind a picture to its owner and its id, and a
+    // wrap to its circle, key version, owner and picture, so the server can't
+    // serve one person's picture as another's, nor move a wrap. All ids are
+    // bound in their one spelling; a non-UUID is an error.
+    //
+    // Lifecycle:
+    //   1. generate_avatar_key(): a new key per picture
+    //   2. seal_avatar(): the picture, once
+    //   3. wrap_avatar_key_for_circle() per circle, wrap_avatar_key_for_self()
+    //   4. unwrap_avatar_key_for_circle() or _for_self(), then open_avatar()
+    // ========================================================================
+
+    /// Generate a fresh 256-bit key for one picture, as 64 lowercase hex
+    /// characters. A new picture gets a new key. The caller never logs it.
+    pub fn generate_avatar_key(&self) -> String {
+        let key: Zeroizing<[u8; 32]> = Zeroizing::new(generate_secure_nonce());
+        hex::encode(key.as_slice())
+    }
+
+    /// Seal a picture under its avatar key, bound to its owner and its id.
+    /// `image` is 1 to 131056 bytes: the ciphertext is at most 131072.
+    pub fn seal_avatar(
+        &self,
+        avatar_key_hex: String,
+        owner_user_id: String,
+        avatar_id: String,
+        image: Vec<u8>,
+    ) -> Result<AvatarSealed, MobileError> {
+        let avatar_key = avatar_key_from_hex(avatar_key_hex)?;
+        let (owner, avatar) = avatar_ids(&owner_user_id, &avatar_id)?;
+        if image.is_empty() || image.len() > MAX_AVATAR_CIPHERTEXT_LEN - AEAD_TAG_LEN {
+            return Err(MobileError::InvalidInput(format!(
+                "a picture is 1 to {} bytes",
+                MAX_AVATAR_CIPHERTEXT_LEN - AEAD_TAG_LEN
+            )));
+        }
+        let (nonce, ciphertext) = seal_bytes_aad(avatar_key.as_slice(), &image, &avatar_image_aad(&owner, &avatar))?;
+        Ok(AvatarSealed { nonce: nonce.to_vec(), ciphertext })
+    }
+
+    /// Open a picture sealed by `seal_avatar`. It opens only as this owner's
+    /// and under this id; a ciphertext over 131072 bytes is refused unopened.
+    pub fn open_avatar(
+        &self,
+        avatar_key_hex: String,
+        owner_user_id: String,
+        avatar_id: String,
+        nonce: Vec<u8>,
+        ciphertext: Vec<u8>,
+    ) -> Result<Vec<u8>, MobileError> {
+        let avatar_key = avatar_key_from_hex(avatar_key_hex)?;
+        let (owner, avatar) = avatar_ids(&owner_user_id, &avatar_id)?;
+        if ciphertext.len() <= AEAD_TAG_LEN || ciphertext.len() > MAX_AVATAR_CIPHERTEXT_LEN {
+            return Err(MobileError::InvalidInput(format!(
+                "a sealed picture is {} to {} bytes",
+                AEAD_TAG_LEN + 1,
+                MAX_AVATAR_CIPHERTEXT_LEN
+            )));
+        }
+        open_bytes_aad(avatar_key.as_slice(), &nonce, &ciphertext, &avatar_image_aad(&owner, &avatar))
+    }
+
+    /// Wrap a picture's key for a circle's members, under the circle key IN USE
+    /// (the version `get_active_version` names, returned in `key_version`),
+    /// bound to the circle, that version, the owner and the picture. The app's
+    /// write gates come first, as for a sealed display name. Refuses a personal
+    /// key slot.
+    pub fn wrap_avatar_key_for_circle(
+        &self,
+        circle_id: String,
+        avatar_key_hex: String,
+        owner_user_id: String,
+        avatar_id: String,
+    ) -> Result<AvatarKeyWrap, MobileError> {
+        // A personal key slot, in any spelling, is no circle: the personal key
+        // wraps a picture's key for its owner only (wrap_avatar_key_for_self).
+        if names_a_personal_slot(&circle_id) {
+            return Err(MobileError::InvalidInput(
+                "a personal key slot is no circle: no picture is shared with it".to_string(),
+            ));
+        }
+        let circle = canonical_id("circle_id", &circle_id)?;
+        let (owner, avatar) = avatar_ids(&owner_user_id, &avatar_id)?;
+        let avatar_key = avatar_key_from_hex(avatar_key_hex)?;
+        let (key_version, circle_key) = self.get_active_circle_key_with_version(&circle)?;
+        let aad = avatar_wrap_circle_aad(&circle, avatar_key_version(key_version)?, &owner, &avatar);
+        let (nonce, wrapped) = seal_bytes_aad(&circle_key, avatar_key.as_slice(), &aad)?;
+        Ok(AvatarKeyWrap { key_version, nonce: nonce.to_vec(), wrapped })
+    }
+
+    /// Open a picture's key a member wrapped for the circle, with the circle
+    /// key held at exactly `key_version`; no other version is tried, and one
+    /// that isn't held is `KeyNotFound`. Refuses a personal key slot. Returns
+    /// the avatar key as 64 hex characters.
+    pub fn unwrap_avatar_key_for_circle(
+        &self,
+        circle_id: String,
+        key_version: i32,
+        owner_user_id: String,
+        avatar_id: String,
+        nonce: Vec<u8>,
+        wrapped: Vec<u8>,
+    ) -> Result<String, MobileError> {
+        if names_a_personal_slot(&circle_id) {
+            return Err(MobileError::InvalidInput(
+                "a personal key slot is no circle: no picture is shared with it".to_string(),
+            ));
+        }
+        let circle = canonical_id("circle_id", &circle_id)?;
+        let (owner, avatar) = avatar_ids(&owner_user_id, &avatar_id)?;
+        let aad = avatar_wrap_circle_aad(&circle, avatar_key_version(key_version)?, &owner, &avatar);
+        let circle_key = self.get_circle_key_version(&circle, key_version)?;
+        open_avatar_key(&circle_key, &nonce, &wrapped, &aad)
+    }
+
+    /// Wrap a picture's key for its owner, this account, under the personal key
+    /// in use and only that. `key_version` is 0.
+    pub fn wrap_avatar_key_for_self(
+        &self,
+        avatar_key_hex: String,
+        owner_user_id: String,
+        avatar_id: String,
+    ) -> Result<AvatarKeyWrap, MobileError> {
+        let (owner, avatar) = avatar_ids(&owner_user_id, &avatar_id)?;
+        let avatar_key = avatar_key_from_hex(avatar_key_hex)?;
+        let personal_key = self
+            .personal_key_in_use()
+            .ok_or_else(|| MobileError::KeyNotFound("No personal key in use".to_string()))?;
+        let aad = avatar_wrap_owner_aad(&owner, &avatar);
+        let (nonce, wrapped) = seal_bytes_aad(&personal_key, avatar_key.as_slice(), &aad)?;
+        Ok(AvatarKeyWrap { key_version: 0, nonce: nonce.to_vec(), wrapped })
+    }
+
+    /// Open the owner's own wrap (`wrap_avatar_key_for_self`) with any personal
+    /// key held, the one in use first, then the rest, retired ones included.
+    /// Returns the avatar key as 64 hex characters.
+    pub fn unwrap_avatar_key_for_self(
+        &self,
+        owner_user_id: String,
+        avatar_id: String,
+        nonce: Vec<u8>,
+        wrapped: Vec<u8>,
+    ) -> Result<String, MobileError> {
+        let (owner, avatar) = avatar_ids(&owner_user_id, &avatar_id)?;
+        let aad = avatar_wrap_owner_aad(&owner, &avatar);
+        if let Some(in_use) = self.personal_key_in_use() {
+            if let Ok(avatar_key) = open_avatar_key(&in_use, &nonce, &wrapped, &aad) {
+                return Ok(avatar_key);
+            }
+        }
+        // Read under the lock, as `open_with_versions` does: no key is copied.
+        let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
+        let mut refused = MobileError::KeyNotFound("No personal key held".to_string());
+        for slot in [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT] {
+            let mut versions: Vec<(&i32, &Zeroizing<Vec<u8>>)> =
+                keys.get(&CircleKey::of(slot)).into_iter().flatten().collect();
+            versions.sort_by(|a, b| b.0.cmp(a.0));
+            for (_, key) in versions {
+                match open_avatar_key(key, &nonce, &wrapped, &aad) {
+                    Ok(avatar_key) => return Ok(avatar_key),
+                    Err(e) => refused = e,
+                }
+            }
+        }
+        Err(refused)
     }
 
     /// Decrypt data by key_id string (routes to session key or circle key version)
@@ -3376,6 +4425,7 @@ impl CryptoManager {
         // device decrypt the previous one's older data.
         self.previous_private_keys.write().unwrap_or_else(|e| e.into_inner()).clear();
         self.previous_signing_keys.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.previous_roots.write().unwrap_or_else(|e| e.into_inner()).clear();
         *self.public_key.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.circle_keys.write().unwrap_or_else(|e| e.into_inner()).clear();
         self.unreadable_circle_keys.write().unwrap_or_else(|e| e.into_inner()).clear();
@@ -3389,6 +4439,7 @@ impl CryptoManager {
         // with `export_member_pins` first).
         *self.signing_keypair.write().unwrap_or_else(|e| e.into_inner()) = None;
         *self.unreadable_signing_seed.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.pq_root.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.pinned_keys.write().unwrap_or_else(|e| e.into_inner()).clear();
         self.identity_pins.write().unwrap_or_else(|e| e.into_inner()).clear();
         self.unconfirmed_rotations.write().unwrap_or_else(|e| e.into_inner()).clear();
@@ -3892,136 +4943,8 @@ impl CryptoManager {
         encrypted_key_hex: String,
         nonce_hex: String,
     ) -> Result<(), MobileError> {
-        // A personal key slot is no circle: no link files a key there.
-        // The server serves none for it.
-        if names_a_personal_slot(&circle_id) {
-            return Err(MobileError::InvalidInput("a personal key slot is no circle: it takes no key chain link".to_string()));
-        }
-        // On a circle with refresh records, a link into a version that has a
-        // record may step further down only where the record it comes from
-        // names that step (`link_to`), and the key it yields is stored only if
-        // it verifies that version's record tag. Links into versions from
-        // before the first record keep the rule below.
-        let expected_tag = match self.chain_link_rule(&circle_id, from_version, to_version) {
-            crate::refresh::LinkRule::Legacy => None,
-            crate::refresh::LinkRule::Refuse(why) => {
-                tracing::warn!(
-                    "import_key_chain_link: REFUSING link v{}->v{} for circle {}: {}",
-                    from_version, to_version, circle_id, why
-                );
-                return Err(MobileError::InvalidInput(format!(
-                    "key chain link v{} -> v{}: {}",
-                    from_version, to_version, why
-                )));
-            }
-            crate::refresh::LinkRule::Checked(check) => Some(check),
-        };
-        // Both version labels are the server's, and nothing inside the link binds
-        // them (the AEAD has no AAD). A link is only ever minted for the step
-        // from the active version to the one below it (`create_key_chain_link`),
-        // so anything else is a relabelled link: the genuine v2->v1 link replayed
-        // as 2->2 would overwrite the active key with the revoked v1 key.
-        if expected_tag.is_none() && (to_version < 1 || from_version.checked_sub(1) != Some(to_version)) {
-            tracing::warn!(
-                "import_key_chain_link: REFUSING link v{}->v{} for circle {} (a link steps exactly one version down)",
-                from_version, to_version, circle_id
-            );
-            return Err(MobileError::InvalidInput(format!(
-                "key chain link must step one version down (got v{} -> v{})",
-                from_version, to_version
-            )));
-        }
-
-        // Get the "from" key (must already be stored)
-        let from_key = {
-            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
-            keys.get(&CircleKey::of(&circle_id))
-                .and_then(|vm| vm.get(&from_version))
-                .cloned()
-                .ok_or_else(|| MobileError::KeyNotFound(format!("Key v{} not found for chain import", from_version)))?
-        };
-
-        let nonce_bytes = hex::decode(&nonce_hex)
-            .map_err(|e| MobileError::CryptoError(format!("Invalid nonce hex: {}", e)))?;
-        let encrypted_bytes = hex::decode(&encrypted_key_hex)
-            .map_err(|e| MobileError::CryptoError(format!("Invalid key hex: {}", e)))?;
-
-        if nonce_bytes.len() != 24 {
-            return Err(MobileError::CryptoError("Invalid nonce length".to_string()));
-        }
-        let mut nonce = [0u8; 24];
-        nonce.copy_from_slice(&nonce_bytes);
-
-        // SECURITY: same guard as create_key_chain_link; copy_from_slice into a
-        // [0u8; 32] panics on a length mismatch (hard app crash across UniFFI).
-        // This checks the input key; the decrypted output is checked below.
-        if from_key.len() != 32 {
-            return Err(MobileError::CryptoError(format!(
-                "Invalid key length for v{}: {}", from_version, from_key.len()
-            )));
-        }
-
-        let mut from_key_arr = [0u8; 32];
-        from_key_arr.copy_from_slice(from_key.as_ref());
-        let cipher = XChaCha20Poly1305::new_from_slice(from_key_arr.as_slice()).expect("32-byte key");
-        from_key_arr.zeroize();
-        let decrypted = Zeroizing::new(cipher.decrypt(&XNonce::from(nonce), encrypted_bytes.as_ref())
-            .map_err(|_| MobileError::DecryptionFailed)?);
-
-        if decrypted.len() != 32 {
-            return Err(MobileError::CryptoError(format!("Invalid key length: {}", decrypted.len())));
-        }
-        if let Some(check) = &expected_tag {
-            if !check.verifies(&decrypted) {
-                tracing::warn!(
-                    "import_key_chain_link: REFUSING link v{}->v{} for circle {}: its key does not verify v{}'s record",
-                    from_version, to_version, circle_id, to_version
-                );
-                return Err(MobileError::InvalidInput(format!(
-                    "key chain link v{} -> v{} carries a key that does not verify v{}'s record",
-                    from_version, to_version, to_version
-                )));
-            }
-        }
-
-        // Store the derived key, only into a version we do not hold yet. A
-        // re-walk of the same chain yields the same bytes (a no-op); different
-        // bytes for a held version are refused, except over our own unconfirmed
-        // rotation: the server's chain then carries the key that won the race.
-        // `to_version` is below `from_version`, which is held, so a link can
-        // never touch the active (highest) version. Lock order: circle_keys,
-        // then unconfirmed_rotations.
-        {
-            let mut keys = self.circle_keys.write().unwrap_or_else(|e| e.into_inner());
-            let mut unconfirmed = self.unconfirmed_rotations.write().unwrap_or_else(|e| e.into_inner());
-            let version_map = keys.entry(CircleKey::of(&circle_id)).or_insert_with(HashMap::new);
-            match version_map.get(&to_version) {
-                Some(held) if ct_eq(held, &decrypted) => {
-                    if unconfirmed.get(&CircleKey::of(&circle_id)) == Some(&to_version) {
-                        unconfirmed.remove(&CircleKey::of(&circle_id));
-                    }
-                    return Ok(());
-                }
-                Some(_) if unconfirmed.get(&CircleKey::of(&circle_id)) == Some(&to_version) => {
-                    tracing::warn!(
-                        "import_key_chain_link: replacing our unconfirmed rotation of circle {} v{} with the chain's key",
-                        circle_id, to_version
-                    );
-                    unconfirmed.remove(&CircleKey::of(&circle_id));
-                }
-                Some(_) => {
-                    tracing::warn!(
-                        "import_key_chain_link: REFUSING link v{}->v{} for circle {}: it carries a different key than the one held for v{}",
-                        from_version, to_version, circle_id, to_version
-                    );
-                    return Err(MobileError::InvalidInput(format!(
-                        "key chain link v{} -> v{} conflicts with the key held for v{}",
-                        from_version, to_version, to_version
-                    )));
-                }
-                None => {}
-            }
-            insert_capped_circle_version(version_map, to_version, decrypted);
+        if !self.take_key_chain_link(&circle_id, from_version, to_version, &encrypted_key_hex, &nonce_hex)? {
+            return Ok(());
         }
 
         // Persist the derived version explicitly: the `store_circle_key` before
@@ -4176,7 +5099,7 @@ impl CryptoManager {
         // link readers cannot parse is worse than none.
         //
         // Safe after the commit above: the cap evicts the oldest version
-        // (`keys().min()`, never the new one) and retains 5, so the
+        // (`keys().min()`, never the new one) and retains the newest, so the
         // immediately-previous key is still present. Called outside the lock
         // scopes above: it takes its own read locks.
         let key_chain_link = match self.create_key_chain_link(circle_id.clone()) {
@@ -4228,7 +5151,7 @@ impl CryptoManager {
         let circle_key: Zeroizing<[u8; 32]> = Zeroizing::new(generate_secure_nonce());
 
         // Generate ephemeral keypair for ECDH
-        let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+        let ephemeral_secret = crate::os_rng::random_static_secret();
         let ephemeral_public = PublicKey::from(&ephemeral_secret);
 
         let shared_secret = ephemeral_secret.diffie_hellman(&our_public_key);
@@ -4415,7 +5338,7 @@ impl CryptoManager {
         };
 
         // Generate ephemeral keypair for ECDH
-        let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+        let ephemeral_secret = crate::os_rng::random_static_secret();
         let ephemeral_public = PublicKey::from(&ephemeral_secret);
 
         let shared_secret = ephemeral_secret.diffie_hellman(&member_public);
@@ -5361,6 +6284,8 @@ impl CryptoManager {
             first_pinned_at: now,
             last_verified_at: now,
             user_approved_change_at: None,
+            mldsa_pubkey_hex: None,
+            kem_pubkey_hex: None,
         };
 
         // Identity-level: a user is one person across circles. Whether their keys
@@ -5393,8 +6318,16 @@ impl CryptoManager {
                         let state =
                             pin_state_against(&reference, &sharing_pubkey_hex, &signing_pubkey_hex);
                         if matches!(state, PinState::Matched) {
-                            // Known keys in a new circle: pin them here too.
-                            pins.insert(key.clone(), fresh_record);
+                            // Known keys in a new circle: pin them here too, with the ML-DSA
+                            // key pinned for the person (it rests on these same keys).
+                            pins.insert(
+                                key.clone(),
+                                PinRecord {
+                                    mldsa_pubkey_hex: reference.mldsa_pubkey_hex.clone(),
+                                    kem_pubkey_hex: reference.kem_pubkey_hex.clone(),
+                                    ..fresh_record
+                                },
+                            );
                             identity.entry(identity_key).or_insert(reference.clone());
                         }
                         // Changed* in a circle with no pin of its own: record
@@ -5482,9 +6415,173 @@ impl CryptoManager {
         identity_reference(&pins, &identity, &user_id).map(|r| r.signing_pubkey_hex)
     }
 
+    /// Pin a member's ML-DSA key beside their classical keys (post-quantum signatures, PQ-4
+    /// step 3; docs security/post-quantum.md 7a), from their account statement as the server
+    /// passed it through (`member-public-keys` or `public-key` with `include_mldsa=1`).
+    ///
+    /// Taken only beside this circle's pin for the member, which must hold exactly the sharing
+    /// and signing keys served (call `pin_member_keys` first; a key change waiting for approval
+    /// pins nothing beside it), and only when the statement verifies with that PINNED signing key
+    /// and with the ML-DSA key it names. Then: no ML-DSA key pinned for the member (here, or for
+    /// the person on the same classical keys) is `NewPinning`, the one pinned is `Matched`, and
+    /// another is `Changed`: refused, the pinned key stays. The safety number does not cover the
+    /// ML-DSA key and no legitimate change keeps the classical keys, so nothing approves it; an
+    /// approved classical key change clears the ML-DSA pin (`approve_member_key_change`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pin_member_mldsa_key(
+        &self,
+        circle_id: String,
+        user_id: String,
+        sharing_pubkey_hex: String,
+        signing_pubkey_hex: String,
+        kem_pubkey_hex: String,
+        mldsa_pubkey_hex: String,
+        pq_keys_signature_hex: String,
+        pq_keys_mldsa_signature_hex: String,
+    ) -> Result<MlDsaPinState, MobileError> {
+        use pingolin_crypto::pq_sig::{account_pq_keys_verify, HybridSignature, MlDsaPublicKey};
+        if names_a_personal_slot(&circle_id) {
+            return Err(MobileError::InvalidInput("a personal key slot is no circle: it has no members".to_string()));
+        }
+        let circle = strict_id("circle_id", &circle_id)?;
+        let user = strict_id("user_id", &user_id)?;
+        let key = format!("{circle}:{user}");
+        let bytes32 = |h: &str| -> Result<[u8; 32], MobileError> {
+            hex::decode(h)?.try_into().map_err(|_| MobileError::InvalidKey)
+        };
+        let sharing = bytes32(&sharing_pubkey_hex)?;
+        bytes32(&signing_pubkey_hex)?;
+        let kem = pingolin_crypto::pq::XWingPublicKey::from_slice(&hex::decode(&kem_pubkey_hex)?)
+            .map_err(|_| MobileError::InvalidKey)?;
+        let mldsa = MlDsaPublicKey::from_bytes(&hex::decode(&mldsa_pubkey_hex)?).map_err(|_| MobileError::InvalidKey)?;
+        let ed25519: [u8; 64] = hex::decode(&pq_keys_signature_hex)?
+            .try_into()
+            .map_err(|_| MobileError::InvalidInput("pq_keys_signature must be 64 bytes".to_string()))?;
+        let signature = HybridSignature { ed25519, mldsa: hex::decode(&pq_keys_mldsa_signature_hex)? };
+        let user_bytes = uuid_to_16_bytes(&user)?;
+        let mldsa_hex = hex::encode(mldsa.as_bytes());
+
+        let state = {
+            let mut pins = self.pinned_keys.write().unwrap_or_else(|e| e.into_inner());
+            let mut identity = self.identity_pins.write().unwrap_or_else(|e| e.into_inner());
+            let Some(mut pin) = pins.get(&key).cloned() else {
+                return Err(MobileError::InvalidInput("the member's keys are not pinned in this circle: pin them first".to_string()));
+            };
+            if !matches!(pin_state_against(&pin, &sharing_pubkey_hex, &signing_pubkey_hex), PinState::Matched) {
+                return Err(MobileError::InvalidInput(
+                    "the keys served differ from the pinned ones: nothing is pinned beside them".to_string(),
+                ));
+            }
+            let pinned_signing = pingolin_crypto::keys::Ed25519PublicKey::from_bytes(bytes32(&pin.signing_pubkey_hex)?);
+            if !account_pq_keys_verify(&user_bytes, &sharing, &kem, &mldsa, &pinned_signing, &signature) {
+                return Err(MobileError::InvalidInput("the account statement does not verify for the pinned keys".to_string()));
+            }
+            // The person's identity pin counts when it rests on the same classical keys.
+            let same_keys = |r: &PinRecord| {
+                r.sharing_pubkey_hex.eq_ignore_ascii_case(&pin.sharing_pubkey_hex)
+                    && r.signing_pubkey_hex.eq_ignore_ascii_case(&pin.signing_pubkey_hex)
+            };
+            let person = identity.get(&user).filter(|r| same_keys(r)).cloned();
+            let pinned = pin.mldsa_pubkey_hex.clone().or_else(|| person.as_ref().and_then(|r| r.mldsa_pubkey_hex.clone()));
+            // The X-Wing key the statement names is pinned with the ML-DSA key (both halves vouch
+            // for it); both come from the account's root, so another beside the same ML-DSA key
+            // is refused like another ML-DSA key.
+            let kem_hex = hex::encode(kem.as_bytes());
+            let pinned_kem = pin.kem_pubkey_hex.clone().or_else(|| person.as_ref().and_then(|r| r.kem_pubkey_hex.clone()));
+            let state = match (pinned, pinned_kem) {
+                (Some(held), _) if !held.eq_ignore_ascii_case(&mldsa_hex) => MlDsaPinState::Changed,
+                (_, Some(held)) if !held.eq_ignore_ascii_case(&kem_hex) => MlDsaPinState::Changed,
+                (Some(_), _) => MlDsaPinState::Matched,
+                (None, _) => MlDsaPinState::NewPinning,
+            };
+            if state != MlDsaPinState::Changed {
+                if pin.mldsa_pubkey_hex.is_none() || pin.kem_pubkey_hex.is_none() {
+                    pin.mldsa_pubkey_hex.get_or_insert_with(|| mldsa_hex.clone());
+                    pin.kem_pubkey_hex.get_or_insert_with(|| kem_hex.clone());
+                    pins.insert(key, pin);
+                }
+                if let Some(mut person) = person.filter(|r| r.mldsa_pubkey_hex.is_none() || r.kem_pubkey_hex.is_none()) {
+                    person.mldsa_pubkey_hex.get_or_insert(mldsa_hex);
+                    person.kem_pubkey_hex.get_or_insert(kem_hex);
+                    identity.insert(user, person);
+                }
+            }
+            state
+        };
+        if state != MlDsaPinState::Changed {
+            if let Err(e) = self.persist_keys() {
+                tracing::warn!("Failed to persist keys after pin_member_mldsa_key: {}", e);
+            }
+        }
+        Ok(state)
+    }
+
+    /// Whether an account statement vouches for its ML-DSA key (post-quantum signatures, PQ-4;
+    /// docs security/post-quantum.md 7a): both signatures over pingolin-crypto's
+    /// `account_pq_keys_statement` verify, the Ed25519 one under `signing_pubkey_hex` (the key the
+    /// caller PINNED for the account, never one the server just served) and the ML-DSA one under
+    /// the key the statement names. For the pin stores kept outside the SDK (Note's apps), which
+    /// pin an ML-DSA key beside the classical keys only when this is true. Hex in; false for
+    /// anything malformed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_account_pq_keys(
+        &self,
+        user_id: String,
+        sharing_pubkey_hex: String,
+        signing_pubkey_hex: String,
+        kem_pubkey_hex: String,
+        mldsa_pubkey_hex: String,
+        pq_keys_signature_hex: String,
+        pq_keys_mldsa_signature_hex: String,
+    ) -> bool {
+        use pingolin_crypto::pq_sig::{account_pq_keys_verify, HybridSignature, MlDsaPublicKey};
+        (|| -> Option<bool> {
+            let user = uuid_to_16_bytes(&canonical_id("user_id", &user_id).ok()?).ok()?;
+            let sharing: [u8; 32] = hex::decode(&sharing_pubkey_hex).ok()?.try_into().ok()?;
+            let signing: [u8; 32] = hex::decode(&signing_pubkey_hex).ok()?.try_into().ok()?;
+            let kem = pingolin_crypto::pq::XWingPublicKey::from_slice(&hex::decode(&kem_pubkey_hex).ok()?).ok()?;
+            let mldsa = MlDsaPublicKey::from_bytes(&hex::decode(&mldsa_pubkey_hex).ok()?).ok()?;
+            let ed25519: [u8; 64] = hex::decode(&pq_keys_signature_hex).ok()?.try_into().ok()?;
+            let signature = HybridSignature { ed25519, mldsa: hex::decode(&pq_keys_mldsa_signature_hex).ok()? };
+            Some(account_pq_keys_verify(
+                &user,
+                &sharing,
+                &kem,
+                &mldsa,
+                &pingolin_crypto::keys::Ed25519PublicKey::from_bytes(signing),
+                &signature,
+            ))
+        })()
+        .unwrap_or(false)
+    }
+
+    /// The ML-DSA key (hex) pinned for `(circle_id, user_id)`: the circle pin's, else the
+    /// person's identity pin's when it holds the same classical keys; `None` when none is pinned.
+    /// Readers verify a member's ML-DSA signatures under this key only, never a served one.
+    pub fn pinned_mldsa_key(&self, circle_id: String, user_id: String) -> Option<String> {
+        let (Ok(key), Ok(user_id)) = (member_pin_key(&circle_id, &user_id), canonical_id("user_id", &user_id)) else {
+            return None;
+        };
+        let pins = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner());
+        let pin = pins.get(&key)?;
+        if let Some(mldsa) = &pin.mldsa_pubkey_hex {
+            return Some(mldsa.clone());
+        }
+        let identity = self.identity_pins.read().unwrap_or_else(|e| e.into_inner());
+        identity
+            .get(&user_id)
+            .filter(|r| {
+                r.sharing_pubkey_hex.eq_ignore_ascii_case(&pin.sharing_pubkey_hex)
+                    && r.signing_pubkey_hex.eq_ignore_ascii_case(&pin.signing_pubkey_hex)
+            })
+            .and_then(|r| r.mldsa_pubkey_hex.clone())
+    }
+
     /// Overwrite a TOFU pin after the user has confirmed via the safety-number
     /// SAS UI. Stamps `user_approved_change_at = now()` so audit logs can
-    /// distinguish a fresh pin from a rotation.
+    /// distinguish a fresh pin from a rotation. The ML-DSA key pinned for the
+    /// member goes with the old keys: the new identity's is pinned from its own
+    /// statement (`pin_member_mldsa_key`).
     pub fn approve_member_key_change(
         &self,
         circle_id: String,
@@ -5522,6 +6619,8 @@ impl CryptoManager {
                     first_pinned_at,
                     last_verified_at: now,
                     user_approved_change_at: Some(now),
+                    mldsa_pubkey_hex: None,
+                    kem_pubkey_hex: None,
                 },
             );
             // The user approved these keys for the person, so a new circle with
@@ -5537,6 +6636,8 @@ impl CryptoManager {
                     first_pinned_at: identity_first,
                     last_verified_at: now,
                     user_approved_change_at: Some(now),
+                    mldsa_pubkey_hex: None,
+                    kem_pubkey_hex: None,
                 },
             );
         }
@@ -6117,7 +7218,7 @@ impl CryptoManager {
             member_public
         };
 
-        let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+        let ephemeral_secret = crate::os_rng::random_static_secret();
         let ephemeral_public = PublicKey::from(&ephemeral_secret);
         let shared_secret = ephemeral_secret.diffie_hellman(&member_public);
         drop(ephemeral_secret); // Explicit drop triggers Zeroize
@@ -6280,6 +7381,178 @@ impl CryptoManager {
         self.active_key_version.read().unwrap_or_else(|e| e.into_inner()).get(&CircleKey::of(&circle_id)).copied()
     }
 
+    /// `import_key_chain_link`, without the write: the link checked, and the key
+    /// it yields held. Whether a version was stored: false when that very key
+    /// was held already.
+    fn take_key_chain_link(
+        &self,
+        circle_id: &str,
+        from_version: i32,
+        to_version: i32,
+        encrypted_key_hex: &str,
+        nonce_hex: &str,
+    ) -> Result<bool, MobileError> {
+        // A personal key slot is no circle: no link files a key there.
+        // The server serves none for it.
+        if names_a_personal_slot(circle_id) {
+            return Err(MobileError::InvalidInput("a personal key slot is no circle: it takes no key chain link".to_string()));
+        }
+        // On a circle with refresh records, a link into a version that has a
+        // record may step further down only where the record it comes from
+        // names that step (`link_to`), and the key it yields is stored only if
+        // it verifies that version's record tag. Links into versions from
+        // before the first record keep the rule below.
+        let expected_tag = match self.chain_link_rule(circle_id, from_version, to_version) {
+            crate::refresh::LinkRule::Legacy => None,
+            crate::refresh::LinkRule::Refuse(why) => {
+                tracing::warn!(
+                    "import_key_chain_link: REFUSING link v{}->v{} for circle {}: {}",
+                    from_version, to_version, circle_id, why
+                );
+                return Err(MobileError::InvalidInput(format!(
+                    "key chain link v{} -> v{}: {}",
+                    from_version, to_version, why
+                )));
+            }
+            crate::refresh::LinkRule::Checked(check) => Some(check),
+        };
+        // Both version labels are the server's, and nothing inside the link binds
+        // them (the AEAD has no AAD). A link is only ever minted for the step
+        // from the active version to the one below it (`create_key_chain_link`),
+        // so anything else is a relabelled link: the genuine v2->v1 link replayed
+        // as 2->2 would overwrite the active key with the revoked v1 key.
+        if expected_tag.is_none() && (to_version < 1 || from_version.checked_sub(1) != Some(to_version)) {
+            tracing::warn!(
+                "import_key_chain_link: REFUSING link v{}->v{} for circle {} (a link steps exactly one version down)",
+                from_version, to_version, circle_id
+            );
+            return Err(MobileError::InvalidInput(format!(
+                "key chain link must step one version down (got v{} -> v{})",
+                from_version, to_version
+            )));
+        }
+
+        // Get the "from" key (must already be stored)
+        let from_key = {
+            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
+            keys.get(&CircleKey::of(&circle_id))
+                .and_then(|vm| vm.get(&from_version))
+                .cloned()
+                .ok_or_else(|| MobileError::KeyNotFound(format!("Key v{} not found for chain import", from_version)))?
+        };
+
+        let nonce_bytes = hex::decode(nonce_hex)
+            .map_err(|e| MobileError::CryptoError(format!("Invalid nonce hex: {}", e)))?;
+        let encrypted_bytes = hex::decode(encrypted_key_hex)
+            .map_err(|e| MobileError::CryptoError(format!("Invalid key hex: {}", e)))?;
+
+        if nonce_bytes.len() != 24 {
+            return Err(MobileError::CryptoError("Invalid nonce length".to_string()));
+        }
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&nonce_bytes);
+
+        // SECURITY: same guard as create_key_chain_link; copy_from_slice into a
+        // [0u8; 32] panics on a length mismatch (hard app crash across UniFFI).
+        // This checks the input key; the decrypted output is checked below.
+        if from_key.len() != 32 {
+            return Err(MobileError::CryptoError(format!(
+                "Invalid key length for v{}: {}", from_version, from_key.len()
+            )));
+        }
+
+        let mut from_key_arr = [0u8; 32];
+        from_key_arr.copy_from_slice(from_key.as_ref());
+        let cipher = XChaCha20Poly1305::new_from_slice(from_key_arr.as_slice()).expect("32-byte key");
+        from_key_arr.zeroize();
+        let decrypted = Zeroizing::new(cipher.decrypt(&XNonce::from(nonce), encrypted_bytes.as_ref())
+            .map_err(|_| MobileError::DecryptionFailed)?);
+
+        if decrypted.len() != 32 {
+            return Err(MobileError::CryptoError(format!("Invalid key length: {}", decrypted.len())));
+        }
+        if let Some(check) = &expected_tag {
+            if !check.verifies(&decrypted) {
+                tracing::warn!(
+                    "import_key_chain_link: REFUSING link v{}->v{} for circle {}: its key does not verify v{}'s record",
+                    from_version, to_version, circle_id, to_version
+                );
+                return Err(MobileError::InvalidInput(format!(
+                    "key chain link v{} -> v{} carries a key that does not verify v{}'s record",
+                    from_version, to_version, to_version
+                )));
+            }
+        }
+
+        // Store the derived key, only into a version we do not hold yet. A
+        // re-walk of the same chain yields the same bytes (a no-op); different
+        // bytes for a held version are refused, except over our own unconfirmed
+        // rotation: the server's chain then carries the key that won the race.
+        // `to_version` is below `from_version`, which is held, so a link can
+        // never touch the active (highest) version. Lock order: circle_keys,
+        // then unconfirmed_rotations.
+        {
+            let mut keys = self.circle_keys.write().unwrap_or_else(|e| e.into_inner());
+            let mut unconfirmed = self.unconfirmed_rotations.write().unwrap_or_else(|e| e.into_inner());
+            let version_map = keys.entry(CircleKey::of(&circle_id)).or_insert_with(HashMap::new);
+            match version_map.get(&to_version) {
+                Some(held) if ct_eq(held, &decrypted) => {
+                    if unconfirmed.get(&CircleKey::of(&circle_id)) == Some(&to_version) {
+                        unconfirmed.remove(&CircleKey::of(&circle_id));
+                    }
+                    return Ok(false);
+                }
+                Some(_) if unconfirmed.get(&CircleKey::of(&circle_id)) == Some(&to_version) => {
+                    tracing::warn!(
+                        "import_key_chain_link: replacing our unconfirmed rotation of circle {} v{} with the chain's key",
+                        circle_id, to_version
+                    );
+                    unconfirmed.remove(&CircleKey::of(&circle_id));
+                }
+                Some(_) => {
+                    tracing::warn!(
+                        "import_key_chain_link: REFUSING link v{}->v{} for circle {}: it carries a different key than the one held for v{}",
+                        from_version, to_version, circle_id, to_version
+                    );
+                    return Err(MobileError::InvalidInput(format!(
+                        "key chain link v{} -> v{} conflicts with the key held for v{}",
+                        from_version, to_version, to_version
+                    )));
+                }
+                None => {}
+            }
+            insert_capped_circle_version(version_map, to_version, decrypted);
+        }
+        Ok(true)
+    }
+
+    /// The links into versions this device doesn't hold, taken as far as they
+    /// go, newest first: each leads to an older version than the one that opens
+    /// it. For the records import (`import_refresh_records`): a start imports
+    /// keys, and with them the links, before this process holds any record, and
+    /// a link into a version that has a record waits for that record
+    /// (`chain_link_rule`). Every link is checked as for `import_key_chain_link`.
+    /// Not written: the caller does. Returns how many versions were stored.
+    pub(crate) fn take_key_chain_links(&self, circle_id: &str, links: &[KeyChainLinkData]) -> usize {
+        let held = |version: i32| {
+            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
+            keys.get(&CircleKey::of(&circle_id)).map_or(false, |versions| versions.contains_key(&version))
+        };
+        let mut newest_first: Vec<&KeyChainLinkData> = links.iter().collect();
+        newest_first.sort_by(|a, b| b.from_version.cmp(&a.from_version));
+        newest_first
+            .into_iter()
+            .filter(|link| {
+                !held(link.to_version)
+                    && held(link.from_version)
+                    && matches!(
+                        self.take_key_chain_link(circle_id, link.from_version, link.to_version, &link.encrypted_key, &link.nonce),
+                        Ok(true)
+                    )
+            })
+            .count()
+    }
+
     /// Every key held for `circle_id` at a version >= 1.
     pub(crate) fn held_keys(&self, circle_id: &str) -> Vec<(u32, Zeroizing<Vec<u8>>)> {
         self.circle_keys
@@ -6439,6 +7712,67 @@ impl CryptoManager {
         Ok(signing_key.sign(message).to_bytes())
     }
 
+    /// The ML-DSA half of a signature over `message`, by this account's ML-DSA key from its
+    /// root, hex. For membership statements; None without the root, and the Ed25519 signature
+    /// then goes alone.
+    pub(crate) fn sign_with_mldsa_key(&self, message: &[u8]) -> Option<String> {
+        let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
+        Self::mldsa_half(&root, message)
+    }
+
+    /// The ML-DSA key pinned for `(circle_id, user_id)` (`pinned_mldsa_key`), only while that
+    /// pin's signing key is `signing_key_hex`: the ML-DSA key belongs to the identity of the Ed25519
+    /// key a signature verified under. A signature that verified under another key (an earlier
+    /// identity's) has no ML-DSA key known here, and its Ed25519 half decides.
+    pub(crate) fn pinned_mldsa_key_with(
+        &self,
+        circle_id: &str,
+        user_id: &str,
+        signing_key_hex: &str,
+    ) -> Option<pingolin_crypto::pq_sig::MlDsaPublicKey> {
+        let key = member_pin_key(circle_id, user_id).ok()?;
+        let same_identity = self
+            .pinned_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|pin| pin.signing_pubkey_hex.eq_ignore_ascii_case(signing_key_hex));
+        if !same_identity {
+            return None;
+        }
+        let pinned = self.pinned_mldsa_key(circle_id.to_string(), user_id.to_string())?;
+        pingolin_crypto::pq_sig::MlDsaPublicKey::from_bytes(&hex::decode(pinned).ok()?).ok()
+    }
+
+    /// The account's key statements: the X-Wing key (hex) the member's account statement
+    /// named when their ML-DSA key was pinned for `(circle_id, user_id)` (the circle pin's, else the
+    /// person's identity pin's on the same classical keys), only while that pin's signing key is
+    /// `signing_key_hex`. A seal goes only to this key once it is pinned.
+    pub(crate) fn pinned_kem_key_with(&self, circle_id: &str, user_id: &str, signing_key_hex: &str) -> Option<String> {
+        let (Ok(key), Ok(user)) = (member_pin_key(circle_id, user_id), canonical_id("user_id", user_id)) else {
+            return None;
+        };
+        let pins = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner());
+        let pin = pins.get(&key).filter(|pin| pin.signing_pubkey_hex.eq_ignore_ascii_case(signing_key_hex))?;
+        if let Some(kem) = &pin.kem_pubkey_hex {
+            return Some(kem.clone());
+        }
+        let identity = self.identity_pins.read().unwrap_or_else(|e| e.into_inner());
+        identity
+            .get(&user)
+            .filter(|r| {
+                r.sharing_pubkey_hex.eq_ignore_ascii_case(&pin.sharing_pubkey_hex)
+                    && r.signing_pubkey_hex.eq_ignore_ascii_case(&pin.signing_pubkey_hex)
+            })
+            .and_then(|r| r.kem_pubkey_hex.clone())
+    }
+
+    /// This account's own ML-DSA public key, from its root; None without one.
+    pub(crate) fn own_mldsa_public_key(&self) -> Option<pingolin_crypto::pq_sig::MlDsaPublicKey> {
+        let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
+        pingolin_crypto::pq_sig::derive_account_mldsa_secret(&root).public_key().ok()
+    }
+
     /// Install the X25519 identity from base64 without persisting. Shared by
     /// `import_private_key` (which then persists) and `load_persisted_keys`
     /// (which must not write while it is still reading).
@@ -6465,6 +7799,16 @@ impl CryptoManager {
         // This prevents correlation attacks and timing analysis
         tracing::debug!("import_private_key: Key pair imported successfully");
 
+        // Another identity: the post-quantum root belonged to the one this
+        // replaces (an email reset makes a new master key and a new root).
+        let replaces_another = self
+            .public_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|held| held.as_bytes() != public.as_bytes());
+        if replaces_another {
+            *self.pq_root.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         *self.private_key.write().unwrap_or_else(|e| e.into_inner()) = Some(secret);
         *self.public_key.write().unwrap_or_else(|e| e.into_inner()) = Some(public);
         Ok(())
@@ -6604,6 +7948,10 @@ impl CryptoManager {
         for (circle_key, spellings) in by_circle {
             let circle_id = circle_key.as_str().to_owned();
             let versions = fold_circle_key_spellings(&circle_key, spellings, &mut unreadable);
+            // Lowest first: past the cap the newest stay, whatever order the
+            // stored map yields them in.
+            let mut versions: Vec<(String, String)> = versions.into_iter().collect();
+            versions.sort_by_key(|(version, _)| version.parse::<i32>().unwrap_or(i32::MIN));
             let mut version_map = keys.remove(&circle_key).unwrap_or_default();
             for (version_str, key_base64) in versions {
                 let Ok(version) = version_str.parse::<i32>() else {
@@ -6765,6 +8113,30 @@ impl CryptoManager {
         )
     }
 
+    /// A stored post-quantum root, taken while none is held. One that does not
+    /// decode to 32 bytes is dropped: the device gets the root again at its
+    /// next sign-in, and nothing reads it before then.
+    fn take_stored_pq_root(&self, stored: Option<&str>) {
+        let mut held = self.pq_root.write().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() {
+            return;
+        }
+        let Some(stored) = stored else { return };
+        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, stored) {
+            Ok(mut bytes) if bytes.len() == 32 => {
+                let mut root = Zeroizing::new([0u8; 32]);
+                root.copy_from_slice(&bytes);
+                bytes.zeroize();
+                *held = Some(root);
+            }
+            Ok(mut bytes) => {
+                bytes.zeroize();
+                tracing::warn!("A stored post-quantum root is not 32 bytes; it waits for the next sign-in");
+            }
+            Err(_) => tracing::warn!("A stored post-quantum root is not base64; it waits for the next sign-in"),
+        }
+    }
+
     /// `load_persisted_keys`' reading of a stored blob. Ok(false): it belongs to
     /// another identity (the next write replaces it). Private, in this block:
     /// UniFFI exports every fn of the exported block, private or not.
@@ -6813,6 +8185,9 @@ impl CryptoManager {
             // It is kept as stored instead (see `take_stored_signing_seed`).
             self.take_stored_signing_seed(data.signing_private_key_b64.as_deref());
         }
+        // The post-quantum root, under the same rule: one held (imported at
+        // sign-in) is the newer, and the identity is matched by now.
+        self.take_stored_pq_root(data.pq_root_b64.as_deref());
 
         // Pins (a missing blob = an install that predates TOFU pinning)
         // and circle keys. On a fresh manager this is a plain load; on one
@@ -6865,6 +8240,7 @@ impl CryptoManager {
         if !has_signing_key {
             self.take_stored_signing_seed(stored.signing_private_key_b64.as_deref());
         }
+        self.take_stored_pq_root(stored.pq_root_b64.as_deref());
         Ok(())
     }
 
@@ -7478,12 +8854,14 @@ const PACKED_LOCATION_WRITE_ENABLED: bool = true;
 /// The plaintext bytes for a location write: packed when
 /// `PACKED_LOCATION_WRITE_ENABLED`, legacy JSON otherwise. Every location
 /// encryptor in this file goes through here, so the two forms can never diverge
-/// between call sites.
+/// between call sites. The zone mark is dropped here while
+/// `ZONE_LOCKED_WRITE_ENABLED` is off (`as_written`), for both forms.
 fn location_plaintext(location: &Location) -> Result<Vec<u8>, MobileError> {
+    let location = as_written(location);
     if PACKED_LOCATION_WRITE_ENABLED {
-        encode_location(location)
+        encode_location(&location)
     } else {
-        Ok(serde_json::to_vec(location)?)
+        Ok(serde_json::to_vec(&*location)?)
     }
 }
 
@@ -7636,6 +9014,61 @@ fn location_aad_v3(sender_pseudonym: &str) -> [u8; 32] {
 /// key_version stays 0 (decrypt tries every circle-key version with one AAD).
 fn msg_key_wrap_aad_v2(target_id: &str) -> [u8; 32] {
     aad_v2_context(b"pingolin.aad.v2.msg_key_wrap", target_id, 0, "", "")
+}
+
+/// The AADs of a profile picture and of its key's two wraps. Each has its own
+/// domain, so none opens as another, and each binds everything that says whose
+/// picture it is: the owner, the picture's id, and for a circle's wrap the
+/// circle and the version of the circle key that wraps it. Ids in their one
+/// spelling (`avatar_ids`, `canonical_id`). The web client mirrors these byte
+/// for byte; the locked vectors are in `avatar_aad_cross_language_vector`.
+fn avatar_image_aad(owner_user_id: &str, avatar_id: &str) -> [u8; 32] {
+    aad_v2_context(b"pingolin.aad.v2.avatar_image", owner_user_id, 0, avatar_id, "")
+}
+
+fn avatar_wrap_circle_aad(circle_id: &str, key_version: u32, owner_user_id: &str, avatar_id: &str) -> [u8; 32] {
+    aad_v2_context(b"pingolin.aad.v2.avatar_wrap_circle", circle_id, key_version, owner_user_id, avatar_id)
+}
+
+fn avatar_wrap_owner_aad(owner_user_id: &str, avatar_id: &str) -> [u8; 32] {
+    aad_v2_context(b"pingolin.aad.v2.avatar_wrap_owner", owner_user_id, 0, owner_user_id, avatar_id)
+}
+
+/// The most a sealed picture may be, its tag included.
+const MAX_AVATAR_CIPHERTEXT_LEN: usize = 131_072;
+const AEAD_TAG_LEN: usize = 16;
+
+/// A picture's owner and id, each in its one spelling.
+fn avatar_ids(owner_user_id: &str, avatar_id: &str) -> Result<(String, String), MobileError> {
+    Ok((canonical_id("owner_user_id", owner_user_id)?, canonical_id("avatar_id", avatar_id)?))
+}
+
+/// An avatar key from its 64 hex characters, which are wiped.
+fn avatar_key_from_hex(avatar_key_hex: String) -> Result<Zeroizing<[u8; 32]>, MobileError> {
+    let avatar_key_hex = Zeroizing::new(avatar_key_hex);
+    let mut key = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(avatar_key_hex.as_bytes(), key.as_mut_slice()).map_err(|_| MobileError::InvalidKey)?;
+    Ok(key)
+}
+
+/// The version of a circle's key, as a wrap's AAD binds it. A circle's versions
+/// start at 1; only a retired personal key's are below.
+fn avatar_key_version(key_version: i32) -> Result<u32, MobileError> {
+    u32::try_from(key_version)
+        .ok()
+        .filter(|version| *version >= 1)
+        .ok_or_else(|| MobileError::KeyNotFound(format!("No circle key has version {}", key_version)))
+}
+
+/// Open a wrapped avatar key with `key`, as 64 hex characters.
+fn open_avatar_key(key: &[u8], nonce: &[u8], wrapped: &[u8], aad: &[u8]) -> Result<String, MobileError> {
+    if wrapped.len() != 32 + AEAD_TAG_LEN {
+        return Err(MobileError::InvalidInput(format!("a wrapped avatar key is {} bytes", 32 + AEAD_TAG_LEN)));
+    }
+    // SECURITY: Zeroizing so the opened key is wiped on drop (the hex String
+    // returned across FFI is the caller's to manage).
+    let avatar_key = Zeroizing::new(open_bytes_aad(key, nonce, wrapped, aad)?);
+    Ok(hex::encode(avatar_key.as_slice()))
 }
 
 /// Convert a UUID string (any canonical hex form: with or without hyphens) to
@@ -7935,6 +9368,28 @@ fn decrypt_raw_bytes_aad(key: &[u8], encrypted_data: &EncryptedData, aad: &[u8])
         .map_err(|_| MobileError::DecryptionFailed)
 }
 
+/// `encrypt_with_raw_key_aad` for payloads that are bytes on the wire (profile
+/// pictures): the same AEAD under a fresh random nonce, returned as bytes.
+fn seal_bytes_aad(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<([u8; 24], Vec<u8>), MobileError> {
+    let key: &[u8; 32] = key.try_into().map_err(|_| MobileError::InvalidKey)?;
+    let nonce: [u8; 24] = generate_secure_nonce();
+    let ciphertext = XChaCha20Poly1305::new(key.into())
+        .encrypt(&XNonce::from(nonce), chacha20poly1305::aead::Payload { msg: plaintext, aad })
+        .map_err(|_| MobileError::EncryptionFailed)?;
+    Ok((nonce, ciphertext))
+}
+
+/// Open what `seal_bytes_aad` sealed. A nonce or key of the wrong length is an
+/// error, and so is a wrong key, nonce, ciphertext or AAD: no plaintext.
+fn open_bytes_aad(key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, MobileError> {
+    let key: &[u8; 32] = key.try_into().map_err(|_| MobileError::InvalidKey)?;
+    let nonce: [u8; 24] =
+        nonce.try_into().map_err(|_| MobileError::InvalidInput("a nonce is 24 bytes".to_string()))?;
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(&XNonce::from(nonce), chacha20poly1305::aead::Payload { msg: ciphertext, aad })
+        .map_err(|_| MobileError::DecryptionFailed)
+}
+
 /// Cross-rotation helper. Tries the v3 sender-bound payload for one
 /// (decrypt_key, pseudonym_source_key) pair: derives the user pseudonym from
 /// `pseudonym_key`, builds `location_aad_v3(pseudonym)`, and AEAD-opens `enc`
@@ -8077,6 +9532,7 @@ impl Default for CryptoManager {
         Self {
             private_key: Arc::new(RwLock::new(None)),
             previous_private_keys: Arc::new(RwLock::new(Vec::new())),
+            previous_roots: Arc::new(RwLock::new(Vec::new())),
             previous_signing_keys: Arc::new(RwLock::new(HashMap::new())),
             public_key: Arc::new(RwLock::new(None)),
             circle_keys: Arc::new(RwLock::new(HashMap::new())),
@@ -8088,6 +9544,7 @@ impl Default for CryptoManager {
             password_key_cache: Arc::new(RwLock::new(None)),
             signing_keypair: Arc::new(RwLock::new(None)),
             unreadable_signing_seed: Arc::new(RwLock::new(None)),
+            pq_root: Arc::new(RwLock::new(None)),
             pinned_keys: Arc::new(RwLock::new(HashMap::new())),
             identity_pins: Arc::new(RwLock::new(HashMap::new())),
             unconfirmed_rotations: Arc::new(RwLock::new(HashMap::new())),
@@ -8130,7 +9587,7 @@ mod tests {
             assert_eq!(loaded.len(), 8, "{slot}: nothing evicted on load");
         }
         let mut map = HashMap::new();
-        for v in 1..=7 {
+        for v in 1..=(MAX_CIRCLE_KEY_VERSIONS as i32 + 2) {
             insert_circle_version("11111111-1111-4111-8111-111111111111", &mut map, v, key(v as u8));
         }
         assert_eq!(map.len(), MAX_CIRCLE_KEY_VERSIONS, "an ordinary circle keeps its cap");
@@ -8329,6 +9786,303 @@ mod tests {
         assert!(manager.export_public_key().is_err() && manager.signing_public_key_hex().is_err());
     }
 
+    /// pingolin-crypto's vectors (tests/data/xwing-vectors.json, a sibling
+    /// checkout like the crate itself): the root and the X-Wing key derive
+    /// from the master key here exactly as everywhere else.
+    /// A root handed back out and taken in again is the same root, and Note's
+    /// vault key v2 is the one Note web derives (pinned on both sides:
+    /// note/ui crypto.pqroot.test.ts).
+    #[test]
+    fn the_pq_root_round_trips_and_derives_note_vault_v2() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let manager = CryptoManager::new();
+        assert_eq!(manager.pq_root_base64(), None);
+        assert_eq!(manager.note_vault_key_v2_base64(), None);
+        manager.import_pq_root(base64::Engine::encode(&b64, [7u8; 32])).unwrap();
+        assert_eq!(manager.pq_root_base64(), Some(base64::Engine::encode(&b64, [7u8; 32])));
+        let v2 = base64::Engine::decode(&b64, manager.note_vault_key_v2_base64().unwrap()).unwrap();
+        assert_eq!(hex::encode(v2), "5d806574b5388d6b554acdd060bb0d908ec1a9e38bb85aaf018080a964e2af99");
+
+        let from_master = CryptoManager::new();
+        from_master.import_pq_root_from_master_key(base64::Engine::encode(&b64, [9u8; 32])).unwrap();
+        let again = CryptoManager::new();
+        again.import_pq_root(from_master.pq_root_base64().unwrap()).unwrap();
+        assert_eq!(again.note_vault_key_v2_base64(), from_master.note_vault_key_v2_base64());
+
+        assert!(manager.import_pq_root(base64::Engine::encode(&b64, [7u8; 31])).is_err());
+        assert!(manager.import_pq_root("not base64!".into()).is_err());
+        assert!(manager.has_pq_root(), "a refused import keeps the root held");
+    }
+
+    #[test]
+    fn the_pq_root_derives_from_the_master_key_as_in_pingolin_crypto() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../pingolin-crypto/tests/data/xwing-vectors.json")).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        for case in vectors["account"].as_array().unwrap() {
+            let master = hex::decode(case["master_key"].as_str().unwrap()).unwrap();
+            let manager = CryptoManager::new();
+            manager.generate_keypair();
+            manager.generate_signing_keypair();
+            manager.import_pq_root_from_master_key(base64::Engine::encode(&b64, &master)).unwrap();
+            let publication = manager.account_kem_key_publication(uuid::Uuid::new_v4().to_string()).unwrap();
+            let kem = base64::Engine::decode(&b64, &publication.kem_public_key).unwrap();
+            assert_eq!(hex::encode(kem), case["pk"].as_str().unwrap());
+        }
+    }
+
+    /// The publication verifies under the account's signing key over the
+    /// statement naming this account and its sharing key, as auth checks it.
+    #[test]
+    fn a_kem_key_publication_is_signed_for_this_account() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let manager = CryptoManager::new();
+        manager.generate_keypair();
+        manager.generate_signing_keypair();
+        manager.import_pq_root_from_master_key(base64::Engine::encode(&b64, [7u8; 32])).unwrap();
+        let user_id = uuid::Uuid::new_v4();
+        let publication = manager.account_kem_key_publication(user_id.to_string()).unwrap();
+        let kem = pingolin_crypto::pq::XWingPublicKey::from_slice(
+            &base64::Engine::decode(&b64, &publication.kem_public_key).unwrap(),
+        )
+        .unwrap();
+        let sharing: [u8; 32] = base64::Engine::decode(&b64, manager.export_public_key().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let signing: [u8; 32] = hex::decode(manager.signing_public_key_hex().unwrap()).unwrap().try_into().unwrap();
+        let signature: [u8; 64] =
+            base64::Engine::decode(&b64, &publication.kem_key_signature).unwrap().try_into().unwrap();
+        let statement = pingolin_crypto::pq::account_kem_key_statement(user_id.as_bytes(), &sharing, &kem);
+        assert!(pingolin_crypto::asymmetric::verify(
+            &pingolin_crypto::keys::Ed25519PublicKey::from_bytes(signing),
+            &statement,
+            &pingolin_crypto::keys::Signature::from_bytes(signature),
+        )
+        .is_ok());
+        let other_account = pingolin_crypto::pq::account_kem_key_statement(uuid::Uuid::new_v4().as_bytes(), &sharing, &kem);
+        assert!(pingolin_crypto::asymmetric::verify(
+            &pingolin_crypto::keys::Ed25519PublicKey::from_bytes(signing),
+            &other_account,
+            &pingolin_crypto::keys::Signature::from_bytes(signature),
+        )
+        .is_err());
+    }
+
+    /// The ML-DSA publication: the key pingolin-crypto's vectors derive from
+    /// the root, and both signatures over the account statement naming this
+    /// account, its sharing key and its X-Wing key, as auth checks them.
+    #[test]
+    fn an_mldsa_key_publication_is_the_vectors_key_signed_for_this_account() {
+        use pingolin_crypto::pq_sig::{account_pq_keys_verify, HybridSignature, MlDsaPublicKey};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../pingolin-crypto/tests/data/mldsa-vectors.json")).unwrap();
+        for case in vectors["pq_keys_statements"].as_array().unwrap() {
+            let manager = CryptoManager::new();
+            manager.generate_keypair();
+            manager.generate_signing_keypair();
+            let root = hex::decode(case["pq_root"].as_str().unwrap()).unwrap();
+            manager.import_pq_root(base64::Engine::encode(&b64, &root)).unwrap();
+            let user_id = uuid::Uuid::new_v4();
+            let publication = manager.account_mldsa_key_publication(user_id.to_string()).unwrap();
+            let decode = |s: &str| base64::Engine::decode(&b64, s).unwrap();
+            let mldsa = MlDsaPublicKey::from_bytes(&decode(&publication.mldsa_public_key)).unwrap();
+            assert_eq!(hex::encode(mldsa.as_bytes()), case["mldsa_pk"].as_str().unwrap(), "the key the root gives");
+            let kem = pingolin_crypto::pq::XWingPublicKey::from_slice(
+                &decode(&manager.account_kem_key_publication(user_id.to_string()).unwrap().kem_public_key),
+            )
+            .unwrap();
+            let sharing: [u8; 32] = decode(&manager.export_public_key().unwrap()).try_into().unwrap();
+            let signing: [u8; 32] = hex::decode(manager.signing_public_key_hex().unwrap()).unwrap().try_into().unwrap();
+            let signing = pingolin_crypto::keys::Ed25519PublicKey::from_bytes(signing);
+            let signature = HybridSignature {
+                ed25519: decode(&publication.pq_keys_signature).try_into().unwrap(),
+                mldsa: decode(&publication.pq_keys_mldsa_signature),
+            };
+            assert!(account_pq_keys_verify(user_id.as_bytes(), &sharing, &kem, &mldsa, &signing, &signature));
+            let other = uuid::Uuid::new_v4();
+            assert!(!account_pq_keys_verify(other.as_bytes(), &sharing, &kem, &mldsa, &signing, &signature));
+        }
+    }
+
+    #[test]
+    fn an_mldsa_key_publication_needs_every_key() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let manager = CryptoManager::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(matches!(manager.account_mldsa_key_publication(id.clone()), Err(MobileError::KeyNotFound(_))));
+        manager.import_pq_root_from_master_key(base64::Engine::encode(&b64, [7u8; 32])).unwrap();
+        assert!(matches!(manager.account_mldsa_key_publication(id.clone()), Err(MobileError::KeyNotFound(_))));
+        manager.generate_keypair();
+        assert!(matches!(manager.account_mldsa_key_publication(id.clone()), Err(MobileError::KeyNotFound(_))));
+        manager.generate_signing_keypair();
+        assert!(manager.account_mldsa_key_publication(id).is_ok());
+        assert!(matches!(manager.account_mldsa_key_publication("not a uuid".into()), Err(MobileError::InvalidInput(_))));
+    }
+
+    /// A member's account statement as their devices publish it: both keys from `root`,
+    /// signed by `signing` and by the ML-DSA key. Hex, as the server passes it through.
+    fn member_statement(
+        user: &str,
+        sharing: [u8; 32],
+        root: [u8; 32],
+        signing: &pingolin_crypto::keys::Ed25519SecretKey,
+    ) -> (String, String, String, String) {
+        use pingolin_crypto::pq_sig::{account_pq_keys_statement, derive_account_mldsa_secret, hybrid_sign};
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let mldsa_secret = derive_account_mldsa_secret(&root);
+        let mldsa = mldsa_secret.public_key().unwrap();
+        let statement = account_pq_keys_statement(&uuid_to_16_bytes(user).unwrap(), &sharing, &kem, &mldsa);
+        let pair = hybrid_sign(signing, &mldsa_secret, &statement).unwrap();
+        (hex::encode(kem.as_bytes()), hex::encode(mldsa.as_bytes()), hex::encode(pair.ed25519), hex::encode(pair.mldsa))
+    }
+
+    /// An ML-DSA key is pinned only beside this circle's matching classical pin, and
+    /// only when the statement verifies with the pinned signing key; another key under the same
+    /// signing key never replaces it; a new circle with the person inherits it; an approved
+    /// classical key change clears it; the pin export carries it.
+    #[test]
+    fn an_mldsa_key_is_pinned_beside_the_classical_pin_and_never_replaced() {
+        use pingolin_crypto::asymmetric::generate_ed25519_keypair;
+        let cm = CryptoManager::new();
+        let user = "b1b1b1b1-0000-4000-8000-0000000000b1";
+        let circle = "c1c1c1c1-0000-4000-8000-0000000000c1";
+        let other_circle = "c2c2c2c2-0000-4000-8000-0000000000c2";
+        let sharing = [0x66u8; 32];
+        let (signing, signing_public) = generate_ed25519_keypair();
+        let (sharing_hex, signing_hex) = (hex::encode(sharing), hex::encode(signing_public.0));
+        let (kem, mldsa, ed, ml) = member_statement(user, sharing, [9u8; 32], &signing);
+        let pin = |circle: &str, sharing_hex: &str, kem: &str, mldsa: &str, ed: &str, ml: &str| {
+            cm.pin_member_mldsa_key(circle.into(), user.into(), sharing_hex.into(), signing_hex.clone(), kem.into(), mldsa.into(), ed.into(), ml.into())
+        };
+
+        // Nothing classical pinned yet: nothing is taken.
+        assert!(matches!(pin(circle, &sharing_hex, &kem, &mldsa, &ed, &ml), Err(MobileError::InvalidInput(_))));
+        assert_eq!(cm.pinned_mldsa_key(circle.into(), user.into()), None);
+        assert!(matches!(cm.pin_member_keys(circle.into(), user.into(), sharing_hex.clone(), signing_hex.clone()).unwrap().state, PinState::NewPinning));
+        assert_eq!(pin(circle, &sharing_hex, &kem, &mldsa, &ed, &ml).unwrap(), MlDsaPinState::NewPinning);
+        assert_eq!(pin(circle, &sharing_hex, &kem, &mldsa, &ed, &ml).unwrap(), MlDsaPinState::Matched);
+        assert_eq!(cm.pinned_mldsa_key(circle.into(), user.into()).as_deref(), Some(mldsa.as_str()));
+
+        // Another ML-DSA key, even signed by the member's own signing key: refused, the pin stays.
+        let (kem2, mldsa2, ed2, ml2) = member_statement(user, sharing, [10u8; 32], &signing);
+        assert_eq!(pin(circle, &sharing_hex, &kem2, &mldsa2, &ed2, &ml2).unwrap(), MlDsaPinState::Changed);
+        assert_eq!(cm.pinned_mldsa_key(circle.into(), user.into()).as_deref(), Some(mldsa.as_str()));
+        // A statement not signed by the pinned signing key, or keys served that differ: nothing.
+        let (forger, _) = generate_ed25519_keypair();
+        let (kem3, mldsa3, ed3, ml3) = member_statement(user, sharing, [11u8; 32], &forger);
+        assert!(matches!(pin(circle, &sharing_hex, &kem3, &mldsa3, &ed3, &ml3), Err(MobileError::InvalidInput(_))));
+        assert!(matches!(pin(circle, &hex::encode([0x67u8; 32]), &kem, &mldsa, &ed, &ml), Err(MobileError::InvalidInput(_))));
+        let mut spoilt = hex::decode(&ml).unwrap();
+        spoilt[7] ^= 1;
+        assert!(matches!(pin(circle, &sharing_hex, &kem, &mldsa, &ed, &hex::encode(spoilt)), Err(MobileError::InvalidInput(_))));
+
+        // The person, met again in another circle on the same keys: the ML-DSA pin comes along.
+        assert!(matches!(cm.pin_member_keys(other_circle.into(), user.into(), sharing_hex.clone(), signing_hex.clone()).unwrap().state, PinState::Matched));
+        assert_eq!(cm.pinned_mldsa_key(other_circle.into(), user.into()).as_deref(), Some(mldsa.as_str()));
+        assert_eq!(pin(other_circle, &sharing_hex, &kem2, &mldsa2, &ed2, &ml2).unwrap(), MlDsaPinState::Changed);
+
+        // The pin export carries it.
+        let exported = cm.export_member_pins("a0a0a0a0-0000-4000-8000-0000000000a0".into()).unwrap();
+        let fresh = CryptoManager::new();
+        fresh.import_member_pins("a0a0a0a0-0000-4000-8000-0000000000a0".into(), exported).unwrap();
+        assert_eq!(fresh.pinned_mldsa_key(circle.into(), user.into()).as_deref(), Some(mldsa.as_str()));
+
+        // An approved classical key change (a new identity) clears it; the new identity's key is
+        // pinned from its own statement, under its new signing key.
+        let (new_signing, new_signing_public) = generate_ed25519_keypair();
+        let new_sharing = [0x68u8; 32];
+        cm.approve_member_key_change(circle.into(), user.into(), hex::encode(new_sharing), hex::encode(new_signing_public.0)).unwrap();
+        assert_eq!(cm.pinned_mldsa_key(circle.into(), user.into()), None);
+        let (kem4, mldsa4, ed4, ml4) = member_statement(user, new_sharing, [12u8; 32], &new_signing);
+        let state = cm.pin_member_mldsa_key(circle.into(), user.into(), hex::encode(new_sharing), hex::encode(new_signing_public.0), kem4, mldsa4.clone(), ed4, ml4).unwrap();
+        assert_eq!(state, MlDsaPinState::NewPinning);
+        assert_eq!(cm.pinned_mldsa_key(circle.into(), user.into()).as_deref(), Some(mldsa4.as_str()));
+    }
+
+    /// The statement check for pin stores outside the SDK: true for the member's own statement
+    /// under their signing key, false for another account, a spoilt half or malformed hex.
+    #[test]
+    fn an_account_statement_verifies_only_for_its_account_and_signer() {
+        use pingolin_crypto::asymmetric::generate_ed25519_keypair;
+        let cm = CryptoManager::new();
+        let user = "b1b1b1b1-0000-4000-8000-0000000000b1";
+        let sharing = [0x66u8; 32];
+        let (signing, signing_public) = generate_ed25519_keypair();
+        let (kem, mldsa, ed, ml) = member_statement(user, sharing, [9u8; 32], &signing);
+        let check = |user: &str, signer: &str, ml: &str| {
+            cm.verify_account_pq_keys(user.into(), hex::encode(sharing), signer.into(), kem.clone(), mldsa.clone(), ed.clone(), ml.into())
+        };
+        let signer = hex::encode(signing_public.0);
+        assert!(check(user, &signer, &ml));
+        assert!(check(&user.to_uppercase(), &signer, &ml), "any spelling of the account");
+        assert!(!check("b2b2b2b2-0000-4000-8000-0000000000b2", &signer, &ml), "another account");
+        assert!(!check(user, &hex::encode(generate_ed25519_keypair().1 .0), &ml), "another signer");
+        let mut spoilt = hex::decode(&ml).unwrap();
+        spoilt[3] ^= 1;
+        assert!(!check(user, &signer, &hex::encode(spoilt)));
+        assert!(!check(user, &signer, "zz"), "malformed hex");
+        assert!(!check("not a uuid", &signer, &ml));
+    }
+
+    /// Two spellings of one pin: one ML-DSA key from the two, none when they disagree; a pin
+    /// with a malformed ML-DSA key is not well formed.
+    #[test]
+    fn spellings_merge_their_mldsa_keys_and_a_malformed_one_is_refused() {
+        let record = |mldsa: Option<&str>| PinRecord {
+            sharing_pubkey_hex: "11".repeat(32),
+            signing_pubkey_hex: "22".repeat(32),
+            first_pinned_at: 1,
+            last_verified_at: 1,
+            user_approved_change_at: None,
+            mldsa_pubkey_hex: mldsa.map(str::to_string),
+            kem_pubkey_hex: None,
+        };
+        let (a, b) = ("aa".repeat(1952), "bb".repeat(1952));
+        assert_eq!(merge_spellings(record(Some(&a)), record(None)).mldsa_pubkey_hex.as_deref(), Some(a.as_str()));
+        assert_eq!(merge_spellings(record(None), record(Some(&a))).mldsa_pubkey_hex.as_deref(), Some(a.as_str()));
+        assert_eq!(merge_spellings(record(Some(&a)), record(Some(&b))).mldsa_pubkey_hex, None);
+        assert!(pin_record_is_well_formed(&record(Some(&a))));
+        assert!(pin_record_is_well_formed(&record(None)));
+        // The X-Wing key named beside it goes with it: kept from either, none when they disagree
+        // or when the ML-DSA keys do, and one of the wrong length is not well formed.
+        let with_kem = |mldsa: &str, kem: Option<&str>| PinRecord { kem_pubkey_hex: kem.map(str::to_string), ..record(Some(mldsa)) };
+        let (k1, k2) = ("11".repeat(1216), "22".repeat(1216));
+        assert_eq!(merge_spellings(with_kem(&a, Some(&k1)), record(Some(&a))).kem_pubkey_hex.as_deref(), Some(k1.as_str()));
+        assert_eq!(merge_spellings(record(Some(&a)), with_kem(&a, Some(&k1))).kem_pubkey_hex.as_deref(), Some(k1.as_str()));
+        assert_eq!(merge_spellings(with_kem(&a, Some(&k1)), with_kem(&a, Some(&k2))).kem_pubkey_hex, None);
+        assert_eq!(merge_spellings(with_kem(&a, Some(&k1)), with_kem(&b, Some(&k1))).kem_pubkey_hex, None, "the ML-DSA keys disagree");
+        assert!(pin_record_is_well_formed(&with_kem(&a, Some(&k1))));
+        assert!(!pin_record_is_well_formed(&with_kem(&a, Some(&"11".repeat(1215)))));
+        assert!(!pin_record_is_well_formed(&record(Some("aa"))));
+        // An older store's record, with no such field, reads as none.
+        let old: PinRecord = serde_json::from_value(serde_json::json!({
+            "sharing_pubkey_hex": "11".repeat(32), "signing_pubkey_hex": "22".repeat(32),
+            "first_pinned_at": 1, "last_verified_at": 1, "user_approved_change_at": null,
+        })).unwrap();
+        assert_eq!(old.mldsa_pubkey_hex, None);
+        assert!(serde_json::to_value(&old).unwrap().get("mldsa_pubkey_hex").is_none(), "written as before when none");
+    }
+
+    /// Without the root, the sharing key or the signing key there is nothing
+    /// to publish, and the error says which.
+    #[test]
+    fn a_kem_key_publication_needs_every_key() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let manager = CryptoManager::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(matches!(manager.account_kem_key_publication(id.clone()), Err(MobileError::KeyNotFound(_))));
+        manager.import_pq_root_from_master_key(base64::Engine::encode(&b64, [7u8; 32])).unwrap();
+        assert!(matches!(manager.account_kem_key_publication(id.clone()), Err(MobileError::KeyNotFound(_))));
+        manager.generate_keypair();
+        assert!(matches!(manager.account_kem_key_publication(id.clone()), Err(MobileError::KeyNotFound(_))));
+        manager.generate_signing_keypair();
+        assert!(manager.account_kem_key_publication(id).is_ok());
+        assert!(matches!(manager.account_kem_key_publication("not a uuid".into()), Err(MobileError::InvalidInput(_))));
+        assert!(matches!(manager.import_pq_root_from_master_key(base64::Engine::encode(&b64, [7u8; 31])), Err(MobileError::InvalidKey)));
+    }
+
     #[derive(Clone, Default)]
     struct SharedStore(Arc<std::sync::Mutex<Option<StoredKeyData>>>);
 
@@ -8361,6 +10115,29 @@ mod tests {
         }
     }
 
+    /// The root is stored with the other keys and read back; a corrupt stored
+    /// root is dropped (the next sign-in brings it); installing another
+    /// identity drops the held root, which belonged to the identity replaced.
+    #[test]
+    fn the_pq_root_persists_with_its_identity_and_goes_with_another() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let store = SharedStore::default();
+        let manager = CryptoManager::new();
+        manager.register_secure_storage(Box::new(store.clone()));
+        manager.generate_keypair();
+        manager.import_pq_root_from_master_key(base64::Engine::encode(&b64, [9u8; 32])).unwrap();
+        manager.persist_keys().unwrap();
+        assert!(store.0.lock().unwrap().as_ref().unwrap().pq_root_b64.is_some());
+        assert!(store.loaded().has_pq_root());
+
+        store.0.lock().unwrap().as_mut().unwrap().pq_root_b64 = Some(base64::Engine::encode(&b64, [1u8; 31]));
+        assert!(!store.loaded().has_pq_root());
+
+        let other = CryptoManager::new();
+        manager.import_private_key(other.generate_keypair().private_key).unwrap();
+        assert!(!manager.has_pq_root());
+    }
+
     /// A circle mark that doesn't read marks every version its circle holds,
     /// goes back exactly as stored, and goes once the circle holds a newer
     /// version (which it could never name); the marks it made stay.
@@ -8385,6 +10162,8 @@ mod tests {
                 first_pinned_at: 7,
                 last_verified_at: 0,
                 user_approved_change_at: None,
+                mldsa_pubkey_hex: None,
+                kem_pubkey_hex: None,
             });
             store.set_pins(&pins);
             let as_stored = serde_json::to_string(&pins[&unread]).unwrap();
@@ -8429,6 +10208,76 @@ mod tests {
             let device_with_mark = store.loaded();
             assert!(device_with_mark.forget_circle_entirely(C));
             assert!(!store.pins().contains_key(&unread), "{prefix}: forgotten with its circle");
+        }
+    }
+
+    /// What a name, a place or a past location was sealed under stays held: a
+    /// start reads back every version the store holds, whichever order the
+    /// stored map yields them in. (The key chain is no way back here: a circle
+    /// with refresh records refuses its steps into versions whose record isn't
+    /// held.)
+    #[test]
+    fn a_start_keeps_every_stored_circle_key_version_whatever_order_it_reads_them_in() {
+        const C: &str = "33333333-3333-4333-8333-333333333333";
+        let store = SharedStore::default();
+        let manager = CryptoManager::new();
+        manager.register_secure_storage(Box::new(store.clone()));
+        manager.generate_keypair();
+        manager.persist_keys().unwrap();
+        let versions: HashMap<String, String> = (1..=24).map(|v| (v.to_string(), b64_key(&[v as u8; 32]))).collect();
+        store.set_circle_keys(&HashMap::from([(C.to_string(), versions)]));
+        // A map yields its entries in no particular order: many starts, many orders.
+        for _ in 0..40 {
+            let device = store.loaded();
+            let keys = device.circle_keys.read().unwrap();
+            let held = &keys[&CircleKey::of(C)];
+            let mut found: Vec<i32> = held.keys().copied().collect();
+            found.sort_unstable();
+            assert_eq!(found, (1..=24).collect::<Vec<i32>>());
+            assert!(held.iter().all(|(v, key)| key.as_slice() == [*v as u8; 32].as_slice()), "each is the key it was");
+            drop(keys);
+            assert_eq!(device.get_active_version(C.into()).unwrap(), 24);
+        }
+        // Written back as it was read: nothing is lost by starting.
+        let device = store.loaded();
+        device.persist_keys().unwrap();
+        assert_eq!(store.circle_keys()[C].len(), 24);
+    }
+
+    /// The same when the key moves on: what came
+    /// before stays readable, many versions back.
+    #[test]
+    fn a_rotation_keeps_the_versions_before_it() {
+        const C: &str = "33333333-3333-4333-8333-333333333333";
+        let mut map = HashMap::new();
+        for v in 1..=24 {
+            insert_circle_version(C, &mut map, v, Zeroizing::new(vec![v as u8; 32]));
+        }
+        assert_eq!(map.len(), 24, "read back");
+        insert_circle_version(C, &mut map, 25, Zeroizing::new(vec![25; 32]));
+        assert_eq!(map.len(), 25, "nothing goes with the new one");
+        assert!(map.contains_key(&7), "what a name was sealed under is still held");
+    }
+
+    /// Past the cap the newest are kept, and which they are does not depend on
+    /// the order a stored map yields.
+    #[test]
+    fn past_the_cap_the_newest_versions_are_kept_whatever_order_they_are_read_in() {
+        const C: &str = "33333333-3333-4333-8333-333333333333";
+        let last = 100;
+        let newest = (last - MAX_CIRCLE_KEY_VERSIONS as i32 + 1..=last).collect::<Vec<i32>>();
+        let store = SharedStore::default();
+        let manager = CryptoManager::new();
+        manager.register_secure_storage(Box::new(store.clone()));
+        manager.generate_keypair();
+        manager.persist_keys().unwrap();
+        let versions: HashMap<String, String> = (1..=last).map(|v| (v.to_string(), b64_key(&[(v % 251) as u8; 32]))).collect();
+        store.set_circle_keys(&HashMap::from([(C.to_string(), versions)]));
+        for _ in 0..20 {
+            let device = store.loaded();
+            let mut found: Vec<i32> = device.circle_keys.read().unwrap()[&CircleKey::of(C)].keys().copied().collect();
+            found.sort_unstable();
+            assert_eq!(found, newest);
         }
     }
 
@@ -8700,6 +10549,7 @@ mod tests {
             timestamp: 1704067200000,
             battery_level: Some(85),
             is_charging: Some(false),
+            zone_locked: None,
         };
 
         let encrypted = manager.encrypt_location(circle_id.clone(), location.clone()).unwrap();
@@ -8722,6 +10572,7 @@ mod tests {
             timestamp: 1_704_067_200_000,
             battery_level: Some(85),
             is_charging: Some(false),
+            zone_locked: None,
         }
     }
 
@@ -8832,6 +10683,45 @@ mod tests {
         assert_eq!(decrypted.longitude, location.longitude);
         assert_eq!(decrypted.timestamp, location.timestamp);
         assert_eq!(decrypted.heading, location.heading);
+    }
+
+    /// A fix moved to a privacy zone's center carries `zone_locked`, but while
+    /// ZONE_LOCKED_WRITE_ENABLED is off the sealed bytes are those of the same fix
+    /// unmarked, on the plain path and the envelope path alike: apps released
+    /// before the readers reject a marked payload whole.
+    #[test]
+    fn a_zone_locked_fix_is_sealed_without_its_mark_while_writing_it_is_off() {
+        let manager = CryptoManager::new();
+        manager.generate_keypair();
+        let circle_id = "zone_mark_circle".to_string();
+        let circle_key = [29u8; 32].to_vec();
+        insert_test_circle_key(&manager, &circle_id, circle_key.clone());
+
+        let mut location = packing_test_location();
+        location.zone_locked = Some(true);
+
+        let sealed = manager.encrypt_location(circle_id.clone(), location.clone()).unwrap();
+        let opened = manager.decrypt_location(circle_id.clone(), sealed.clone()).unwrap();
+        assert_eq!(opened.zone_locked, None);
+        assert_eq!(opened.latitude, location.latitude);
+        let plaintext = decrypt_raw_bytes(&circle_key, &sealed).unwrap();
+        assert_eq!(plaintext[0], 0xB1, "packed");
+        assert_eq!(plaintext[1] & 0x80, 0, "bit 7 must not be set yet");
+
+        let envelope = manager
+            .envelope_encrypt_location_v2(location, vec![circle_id.clone()])
+            .unwrap();
+        let wrap = &envelope.key_wraps[0];
+        let read = manager
+            .unwrap_and_decrypt_location_v2(
+                circle_id,
+                wrap.wrapped_key.clone(),
+                wrap.wrapped_key_nonce.clone(),
+                envelope.ciphertext.clone(),
+                envelope.ciphertext_nonce.clone(),
+            )
+            .unwrap();
+        assert_eq!(read.zone_locked, None);
     }
 
     #[test]
@@ -9268,6 +11158,7 @@ mod tests {
             timestamp: 1704067200000,
             battery_level: Some(85),
             is_charging: Some(false),
+            zone_locked: None,
         };
 
         // Envelope encrypt
@@ -9319,6 +11210,7 @@ mod tests {
             timestamp: 1704067200000,
             battery_level: None,
             is_charging: None,
+            zone_locked: None,
         };
 
         // Envelope encrypt for all targets
@@ -9364,6 +11256,7 @@ mod tests {
             timestamp: 1704067200000,
             battery_level: None,
             is_charging: None,
+            zone_locked: None,
         };
 
         let envelope = manager.envelope_encrypt_location(location, vec![circle_id.clone()]).unwrap();
@@ -9395,6 +11288,7 @@ mod tests {
             timestamp: 1704067200000,
             battery_level: None,
             is_charging: None,
+            zone_locked: None,
         };
 
         let result = manager.envelope_encrypt_location(location, vec![]);
@@ -9419,6 +11313,7 @@ mod tests {
             timestamp: 1704067200000,
             battery_level: None,
             is_charging: None,
+            zone_locked: None,
         };
 
         // Encrypt the same location twice: should produce different ciphertexts
@@ -9792,6 +11687,7 @@ mod tests {
             timestamp: 1_700_000_000_000,
             battery_level: None,
             is_charging: None,
+            zone_locked: None,
         }
     }
 
@@ -10739,8 +12635,856 @@ mod tests {
         )
     }
 
+    /// Hybrid signatures: a seal signature's ML-DSA half is checked under
+    /// the ML-DSA key pinned for its signer, over the digest its Ed25519 half signs. A half that
+    /// does not verify there refuses a seal alone and sets aside a seal beside a wrap; with no
+    /// half, or no ML-DSA key pinned for the signer, the seal stands on its Ed25519 half.
+    #[test]
+    fn a_seal_signatures_mldsa_half_is_checked_under_the_signers_pinned_key() {
+        use pingolin_crypto::pq_wrap::{
+            seal_circle_key, xwing_wrap_signature_digest, CIRCLE_KEY_WRAP_XWING_CONTEXT,
+            DOMAIN_ROTATION_MEMBER_WRAP_XWING,
+        };
+        let circle_key = [7u8; 32];
+        let (a, a_sharing_hex, a_signing_hex) = make_signer_with_circle(WRAP_CIRCLE, circle_key.to_vec());
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let a_root = [5u8; 32];
+        a.import_pq_root(base64::Engine::encode(&b64, a_root)).unwrap();
+        let publication = a.account_mldsa_key_publication(WRAP_A_UID.to_string()).unwrap();
+        let kem_publication = a.account_kem_key_publication(WRAP_A_UID.to_string()).unwrap();
+        let hex_of = |s: &str| hex::encode(base64::Engine::decode(&b64, s).unwrap());
+        let recipient = |root: u8, pin_mldsa: bool| {
+            let (b, b_pub) = make_recipient();
+            b.import_pq_root(base64::Engine::encode(&b64, [root; 32])).unwrap();
+            b.pin_member_keys(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), a_sharing_hex.clone(), a_signing_hex.clone())
+                .unwrap();
+            if pin_mldsa {
+                let state = b
+                    .pin_member_mldsa_key(
+                        WRAP_CIRCLE.to_string(),
+                        WRAP_A_UID.to_string(),
+                        a_sharing_hex.clone(),
+                        a_signing_hex.clone(),
+                        hex_of(&kem_publication.kem_public_key),
+                        hex_of(&publication.mldsa_public_key),
+                        hex_of(&publication.pq_keys_signature),
+                        hex_of(&publication.pq_keys_mldsa_signature),
+                    )
+                    .unwrap();
+                assert_eq!(state, MlDsaPinState::NewPinning);
+            }
+            (b, b_pub)
+        };
+        // A's seal of `key` for the recipient whose root is filled with `root`: its Ed25519
+        // signature, and an ML-DSA half by the key `mldsa_root` gives, spoilt if asked.
+        let seal_for = |root: u8, key: [u8; 32], mldsa_root: [u8; 32], spoil_half: bool| {
+            let kem = pingolin_crypto::pq::derive_account_xwing_secret(&[root; 32]).public_key();
+            let circle = uuid_to_16_bytes(WRAP_CIRCLE).unwrap();
+            let sender = uuid_to_16_bytes(WRAP_A_UID).unwrap();
+            let to = uuid_to_16_bytes(WRAP_B_UID).unwrap();
+            let seal = seal_circle_key(&kem, &key, CIRCLE_KEY_WRAP_XWING_CONTEXT, &circle, 1, &to).unwrap();
+            let digest =
+                xwing_wrap_signature_digest(DOMAIN_ROTATION_MEMBER_WRAP_XWING, &sender, &to, Some(&circle), None, 1, &seal, &kem);
+            let signature = a.signing_keypair.read().unwrap().as_ref().unwrap().sign(&digest).to_bytes();
+            let mut half = pingolin_crypto::pq_sig::derive_account_mldsa_secret(&mldsa_root).sign(&digest).unwrap();
+            if spoil_half {
+                half[0] ^= 1;
+            }
+            (hex::encode(seal), hex::encode(signature), hex::encode(half))
+        };
+        let alone = |b: &CryptoManager, (seal, signature, half): (String, String, String), with_half: bool| {
+            b.store_circle_key_with_seal(
+                WRAP_CIRCLE.to_string(),
+                String::new(),
+                String::new(),
+                1,
+                WRAP_A_UID.to_string(),
+                WRAP_B_UID.to_string(),
+                None,
+                None,
+                Some(seal),
+                Some(signature),
+                with_half.then_some(half),
+            )
+        };
+        let held = |b: &CryptoManager| b.get_circle_key_version(WRAP_CIRCLE, 1).ok().map(|k| k.to_vec());
+
+        // A seal alone whose halves both verify: taken.
+        let (b, _) = recipient(1, true);
+        alone(&b, seal_for(1, circle_key, a_root, false), true).expect("both halves verify");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+
+        // A spoilt half, or a half by another ML-DSA key, refuses it.
+        let (b, _) = recipient(2, true);
+        assert!(matches!(alone(&b, seal_for(2, circle_key, a_root, true), true), Err(MobileError::SignatureInvalid)));
+        assert_eq!(held(&b), None, "nothing stored");
+        let (b, _) = recipient(3, true);
+        assert!(matches!(alone(&b, seal_for(3, circle_key, [9u8; 32], false), true), Err(MobileError::SignatureInvalid)));
+        assert_eq!(held(&b), None);
+
+        // No half (an older writer), or no ML-DSA key pinned for the signer: the
+        // Ed25519 half decides, as before.
+        let (b, _) = recipient(4, true);
+        alone(&b, seal_for(4, circle_key, a_root, false), false).expect("no half");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+
+        // From the version the circle's records show a signer writing pairs, a seal needs its
+        // half: one without is refused as a bad signature, one with it stands, and below that
+        // version the Ed25519 half decides.
+        let required_from = |b: &CryptoManager, from: u32| {
+            b.refresh.write().unwrap().insert(
+                CircleKey::of(WRAP_CIRCLE),
+                crate::refresh::CircleChain { latched: true, pairs_from: Some(from), ..Default::default() },
+            );
+        };
+        let (b, _) = recipient(10, true);
+        required_from(&b, 1);
+        assert!(matches!(alone(&b, seal_for(10, circle_key, a_root, false), false), Err(MobileError::SignatureInvalid)), "no half at P");
+        assert_eq!(held(&b), None);
+        alone(&b, seal_for(10, circle_key, a_root, false), true).expect("with its half at P");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+        let (b, _) = recipient(11, false);
+        required_from(&b, 2);
+        alone(&b, seal_for(11, circle_key, a_root, false), false).expect("below P: as before");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+        let (b, _) = recipient(5, false);
+        alone(&b, seal_for(5, circle_key, a_root, true), true).expect("no ML-DSA key pinned: the half is not checked");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+
+        // Beside a classical wrap: a seal of another key is a tampered row when both halves
+        // verify; with a spoilt half it is set aside, and the wrap stands.
+        let beside = |b: &CryptoManager, b_pub: String, (seal, signature, half): (String, String, String)| {
+            let bundle = a
+                .wrap_circle_key_for_member_full(
+                    WRAP_CIRCLE.to_string(),
+                    b_pub,
+                    WRAP_A_UID.to_string(),
+                    WRAP_B_UID.to_string(),
+                    String::new(),
+                )
+                .unwrap();
+            b.store_circle_key_with_seal(
+                WRAP_CIRCLE.to_string(),
+                wrap_encrypted_key_hex(&bundle),
+                bundle.ephemeral_public_key.clone(),
+                1,
+                WRAP_A_UID.to_string(),
+                WRAP_B_UID.to_string(),
+                Some(bundle.wrap_signature.clone()),
+                Some(a_signing_hex.clone()),
+                Some(seal),
+                Some(signature),
+                Some(half),
+            )
+        };
+        let (b, b_pub) = recipient(6, true);
+        assert!(matches!(beside(&b, b_pub, seal_for(6, [8u8; 32], a_root, false)), Err(MobileError::SignatureInvalid)));
+        let (b, b_pub) = recipient(7, true);
+        beside(&b, b_pub, seal_for(7, [8u8; 32], a_root, true)).expect("a seal whose half fails is set aside");
+        assert_eq!(held(&b), Some(circle_key.to_vec()), "the classical wrap's key");
+    }
+
+    /// A membership statement's signature goes as a pair from a signer that holds its root,
+    /// and a reader checks the half under the ML-DSA key it pinned for the signer (the signer its
+    /// own statement under its own key); none pinned, or no half, leaves the Ed25519 check alone.
+    #[test]
+    fn a_membership_statements_mldsa_half_is_written_and_checked_under_the_pinned_key() {
+        use crate::membership::OwnStatementSigner;
+        let (a, a_sharing_hex, a_signing_hex) = make_signer_with_circle(WRAP_CIRCLE, vec![7u8; 32]);
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let invite = |a: &CryptoManager| {
+            a.sign_invitation_to_email(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), "zoe@example.test".to_string()).unwrap()
+        };
+        assert_eq!(invite(&a).signature_mldsa_hex, None, "no root: no half");
+        a.import_pq_root(base64::Engine::encode(&b64, [5u8; 32])).unwrap();
+        let signed = invite(&a);
+        let half = signed.signature_mldsa_hex.clone().expect("a half");
+        let mut spoilt = hex::decode(&half).unwrap();
+        spoilt[3] ^= 1;
+        let spoilt = hex::encode(spoilt);
+
+        let publication = a.account_mldsa_key_publication(WRAP_A_UID.to_string()).unwrap();
+        let kem_publication = a.account_kem_key_publication(WRAP_A_UID.to_string()).unwrap();
+        let hex_of = |s: &str| hex::encode(base64::Engine::decode(&b64, s).unwrap());
+        let (b, _) = make_recipient();
+        b.pin_member_keys(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), a_sharing_hex.clone(), a_signing_hex.clone()).unwrap();
+        let state = b
+            .pin_member_mldsa_key(
+                WRAP_CIRCLE.to_string(),
+                WRAP_A_UID.to_string(),
+                a_sharing_hex.clone(),
+                a_signing_hex.clone(),
+                hex_of(&kem_publication.kem_public_key),
+                hex_of(&publication.mldsa_public_key),
+                hex_of(&publication.pq_keys_signature),
+                hex_of(&publication.pq_keys_mldsa_signature),
+            )
+            .unwrap();
+        assert_eq!(state, MlDsaPinState::NewPinning);
+        let verify = |m: &CryptoManager, half: Option<&str>| {
+            m.verify_membership_statement(
+                signed.statement_hex.clone(), signed.signature_hex.clone(), a_signing_hex.clone(), half.map(str::to_string),
+            )
+            .unwrap()
+        };
+        assert!(verify(&b, Some(&half)), "both halves verify under the pinned keys");
+        assert!(!verify(&b, Some(&spoilt)), "a spoilt half does not");
+        assert!(verify(&b, None), "no half (an older writer): the Ed25519 signature decides");
+
+        let (c, _) = make_recipient();
+        c.pin_member_keys(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), a_sharing_hex.clone(), a_signing_hex.clone()).unwrap();
+        assert!(verify(&c, Some(&spoilt)), "no ML-DSA key pinned: the half is not checked");
+
+        // A's statement from before a reset: an earlier signing key and an earlier ML-DSA key. The
+        // ML-DSA key b pinned is the new identity's, so it says nothing about a signature under
+        // the earlier key: there the Ed25519 half decides.
+        let (e, _, e_signing_hex) = make_signer_with_circle(WRAP_CIRCLE, vec![7u8; 32]);
+        e.import_pq_root(base64::Engine::encode(&b64, [6u8; 32])).unwrap();
+        let earlier = invite(&e);
+        assert!(earlier.signature_mldsa_hex.is_some());
+        assert!(
+            b.verify_membership_statement(
+                earlier.statement_hex.clone(), earlier.signature_hex.clone(), e_signing_hex, earlier.signature_mldsa_hex.clone(),
+            )
+            .unwrap(),
+            "under an earlier signing key no ML-DSA key is known here"
+        );
+
+        assert_eq!(
+            a.verify_own_membership_statement(signed.statement_hex.clone(), signed.signature_hex.clone(), Some(half.clone())).unwrap(),
+            OwnStatementSigner::CurrentKey
+        );
+        assert_eq!(
+            a.verify_own_membership_statement(signed.statement_hex.clone(), signed.signature_hex.clone(), Some(spoilt)).unwrap(),
+            OwnStatementSigner::NotOurs,
+            "its own statement's half is checked under its own ML-DSA key"
+        );
+    }
+
+    /// The account's key statements: once a member's ML-DSA key is pinned from their account
+    /// statement (both halves), the X-Wing key that statement named is pinned with it, and a seal
+    /// goes only to that key: another one gets none, even with a KEM statement (Ed25519 alone)
+    /// under the member's key, which a forger of Ed25519 could make. Without that pin the KEM
+    /// statement decides, as before. Another X-Wing key beside the same ML-DSA key is refused.
+    #[test]
+    fn a_seal_goes_only_to_the_x_wing_key_the_members_pair_signed_statement_named() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let hex_of = |s: &str| hex::encode(base64::Engine::decode(&b64, s).unwrap());
+        let (a, _, _) = make_signer_with_circle(WRAP_CIRCLE, vec![7u8; 32]);
+        let (b, b_pub) = make_recipient();
+        b.generate_signing_keypair();
+        b.import_pq_root(base64::Engine::encode(&b64, [9u8; 32])).unwrap();
+        let b_sharing: [u8; 32] = base64::Engine::decode(&b64, &b_pub).unwrap().try_into().unwrap();
+        let b_signing = b.signing_keypair.read().unwrap().as_ref().unwrap().clone();
+        let b_signing_hex = hex::encode(b_signing.verifying_key().as_bytes());
+        let b_uid = uuid_to_16_bytes(WRAP_B_UID).unwrap();
+        let b_kem = pingolin_crypto::pq::derive_account_xwing_secret(&[9u8; 32]).public_key();
+        let forged_kem = pingolin_crypto::pq::derive_account_xwing_secret(&[0x66u8; 32]).public_key();
+        let kem_statement = |kem: &pingolin_crypto::pq::XWingPublicKey| {
+            hex::encode(b_signing.sign(&pingolin_crypto::pq::account_kem_key_statement(&b_uid, &b_sharing, kem)).to_bytes())
+        };
+        let seal = |writer: &CryptoManager, kem: &pingolin_crypto::pq::XWingPublicKey| {
+            writer
+                .seal_circle_key_for_member(
+                    WRAP_CIRCLE.to_string(), 1, WRAP_A_UID.to_string(), WRAP_B_UID.to_string(),
+                    "pingolin.sig.v1.rotation_member_wrap".to_string(), Some(hex::encode(b_sharing)), Some(b_signing_hex.clone()),
+                    Some(hex::encode(kem.as_bytes())), Some(kem_statement(kem)),
+                )
+                .unwrap()
+        };
+        assert!(seal(&a, &forged_kem).is_some(), "no pair-signed statement pinned yet: the KEM statement decides");
+
+        a.pin_member_keys(WRAP_CIRCLE.to_string(), WRAP_B_UID.to_string(), hex::encode(b_sharing), b_signing_hex.clone()).unwrap();
+        let mldsa = b.account_mldsa_key_publication(WRAP_B_UID.to_string()).unwrap();
+        let kem = b.account_kem_key_publication(WRAP_B_UID.to_string()).unwrap();
+        let pin = |kem_hex: String, pq_sig: String, pq_mldsa_sig: String| {
+            a.pin_member_mldsa_key(
+                WRAP_CIRCLE.to_string(), WRAP_B_UID.to_string(), hex::encode(b_sharing), b_signing_hex.clone(), kem_hex,
+                hex_of(&mldsa.mldsa_public_key), pq_sig, pq_mldsa_sig,
+            )
+            .unwrap()
+        };
+        assert_eq!(pin(hex_of(&kem.kem_public_key), hex_of(&mldsa.pq_keys_signature), hex_of(&mldsa.pq_keys_mldsa_signature)), MlDsaPinState::NewPinning);
+        assert_eq!(a.pinned_kem_key_with(WRAP_CIRCLE, WRAP_B_UID, &b_signing_hex), Some(hex::encode(b_kem.as_bytes())));
+        assert!(seal(&a, &b_kem).is_some(), "the X-Wing key the statement named");
+        assert!(seal(&a, &forged_kem).is_none(), "another, with a KEM statement under B's Ed25519 key");
+        assert_eq!(a.pinned_kem_key_with(WRAP_CIRCLE, WRAP_B_UID, &"ab".repeat(32)), None, "another signing key: nothing known");
+
+        // A statement naming another X-Wing key beside the same ML-DSA key (both halves made with
+        // B's keys) is refused, and the pinned X-Wing key stays.
+        let root = [9u8; 32];
+        let mldsa_key = pingolin_crypto::pq_sig::derive_account_mldsa_secret(&root);
+        let mldsa_public = mldsa_key.public_key().unwrap();
+        let other = pingolin_crypto::pq_sig::account_pq_keys_statement(&b_uid, &b_sharing, &forged_kem, &mldsa_public);
+        let (ed25519, ml) = (b_signing.sign(&other).to_bytes(), mldsa_key.sign(&other).unwrap());
+        assert_eq!(pin(hex::encode(forged_kem.as_bytes()), hex::encode(ed25519), hex::encode(ml)), MlDsaPinState::Changed);
+        assert_eq!(a.pinned_kem_key_with(WRAP_CIRCLE, WRAP_B_UID, &b_signing_hex), Some(hex::encode(b_kem.as_bytes())));
+    }
+
+    /// ML-DSA writers: a sender that holds its root seals with the signature's ML-DSA half, by the
+    /// key its root gives, over the digest its Ed25519 half signs; a reader that pinned that key
+    /// takes the pair. Without the root the seal goes with its Ed25519 half alone.
+    #[test]
+    fn a_member_seal_from_a_sender_with_its_root_comes_as_a_pair() {
+        use pingolin_crypto::pq_wrap::{xwing_wrap_signature_digest, DOMAIN_ROTATION_MEMBER_WRAP_XWING};
+        let circle_key = [7u8; 32];
+        let (a, a_sharing_hex, a_signing_hex) = make_signer_with_circle(WRAP_CIRCLE, circle_key.to_vec());
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (b, b_pub) = make_recipient();
+        b.generate_signing_keypair();
+        b.import_pq_root(base64::Engine::encode(&b64, [9u8; 32])).unwrap();
+        let b_sharing: [u8; 32] = base64::Engine::decode(&b64, &b_pub).unwrap().try_into().unwrap();
+        let b_signing = b.signing_keypair.read().unwrap().as_ref().unwrap().clone();
+        let b_kem = pingolin_crypto::pq::derive_account_xwing_secret(&[9u8; 32]).public_key();
+        let b_uid = uuid_to_16_bytes(WRAP_B_UID).unwrap();
+        let statement =
+            hex::encode(b_signing.sign(&pingolin_crypto::pq::account_kem_key_statement(&b_uid, &b_sharing, &b_kem)).to_bytes());
+        let seal = |a: &CryptoManager| {
+            a.seal_circle_key_for_member(
+                WRAP_CIRCLE.to_string(),
+                1,
+                WRAP_A_UID.to_string(),
+                WRAP_B_UID.to_string(),
+                "pingolin.sig.v1.rotation_member_wrap".to_string(),
+                Some(hex::encode(b_sharing)),
+                Some(hex::encode(b_signing.verifying_key().as_bytes())),
+                Some(hex::encode(b_kem.as_bytes())),
+                Some(statement.clone()),
+            )
+            .unwrap()
+            .expect("a seal")
+        };
+
+        assert_eq!(seal(&a).pq_wrap_signature_mldsa_hex, None, "no root: no half");
+
+        let a_root = [5u8; 32];
+        a.import_pq_root(base64::Engine::encode(&b64, a_root)).unwrap();
+        let sealed = seal(&a);
+        let half = hex::decode(sealed.pq_wrap_signature_mldsa_hex.clone().expect("a half")).unwrap();
+        let digest = xwing_wrap_signature_digest(
+            DOMAIN_ROTATION_MEMBER_WRAP_XWING,
+            &uuid_to_16_bytes(WRAP_A_UID).unwrap(),
+            &b_uid,
+            Some(&uuid_to_16_bytes(WRAP_CIRCLE).unwrap()),
+            None,
+            1,
+            &hex::decode(&sealed.pq_wrap_hex).unwrap(),
+            &b_kem,
+        );
+        let a_mldsa = pingolin_crypto::pq_sig::derive_account_mldsa_secret(&a_root).public_key().unwrap();
+        assert!(a_mldsa.verify(&digest, &half), "over the digest the Ed25519 half signs");
+
+        // B pins A's classical and ML-DSA keys and takes the pair as a seal alone.
+        b.pin_member_keys(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), a_sharing_hex.clone(), a_signing_hex.clone())
+            .unwrap();
+        let publication = a.account_mldsa_key_publication(WRAP_A_UID.to_string()).unwrap();
+        let kem_publication = a.account_kem_key_publication(WRAP_A_UID.to_string()).unwrap();
+        let hex_of = |s: &str| hex::encode(base64::Engine::decode(&b64, s).unwrap());
+        let state = b
+            .pin_member_mldsa_key(
+                WRAP_CIRCLE.to_string(),
+                WRAP_A_UID.to_string(),
+                a_sharing_hex.clone(),
+                a_signing_hex.clone(),
+                hex_of(&kem_publication.kem_public_key),
+                hex_of(&publication.mldsa_public_key),
+                hex_of(&publication.pq_keys_signature),
+                hex_of(&publication.pq_keys_mldsa_signature),
+            )
+            .unwrap();
+        assert_eq!(state, MlDsaPinState::NewPinning);
+        b.store_circle_key_with_seal(
+            WRAP_CIRCLE.to_string(),
+            String::new(),
+            String::new(),
+            1,
+            WRAP_A_UID.to_string(),
+            WRAP_B_UID.to_string(),
+            None,
+            None,
+            Some(sealed.pq_wrap_hex.clone()),
+            Some(sealed.pq_wrap_signature_hex.clone()),
+            sealed.pq_wrap_signature_mldsa_hex.clone(),
+        )
+        .expect("the pair");
+        assert_eq!(b.get_circle_key_version(WRAP_CIRCLE, 1).unwrap().to_vec(), circle_key.to_vec());
+    }
+
     // 1. Pinned signer + valid signature -> accept (and the stored key is the
     //    real circle key, proven by a cross-instance encrypt/decrypt).
+    /// Post-quantum: an X-Wing seal beside the classical wrap must hold the
+    /// same key under the same signer.
+    /// The same key is stored; another key, validly signed, is a tampered row
+    /// and refused; a seal whose signature fails, or a device without the root,
+    /// sets the seal aside and keeps the classical wrap.
+    /// Post-quantum writer: A seals the circle key for B (seal_circle_key_for_member) only to
+    /// B's X-Wing key as B's statement signs it under the key A confirmed for B, and B's reader
+    /// (store_circle_key_with_seal) takes it beside the classical wrap: the same key.
+    #[test]
+    fn a_note_share_seal_reads_same_another_or_aside() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let root = [9u8; 32];
+        let (me, _) = make_recipient();
+        me.import_pq_root(base64::Engine::encode(&b64, root)).unwrap();
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let sharer = SigningKey::from_bytes(&[3u8; 32]);
+        let item = "33333333-3333-4333-8333-333333333333";
+        let id = |s: &str| uuid_to_16_bytes(s).unwrap();
+        let key = [0x42u8; 32];
+        let seal = pingolin_crypto::pq_note_share::seal_note_content_key(&kem, &key, &id(item), 4, &id(WRAP_B_UID)).unwrap();
+        let digest = pingolin_crypto::pq_note_share::note_share_xwing_signature_digest(
+            &id(WRAP_A_UID), &id(WRAP_B_UID), &id(item), 4, &seal, &kem,
+        );
+        let seal_b64 = base64::Engine::encode(&b64, &seal);
+        let signature = hex::encode(sharer.sign(&digest).to_bytes());
+        let signer = hex::encode(sharer.verifying_key().as_bytes());
+        let check = |m: &CryptoManager, content_key: &[u8], seal: &str, signer: &str, generation: u32| {
+            m.check_note_share_seal(
+                content_key.to_vec(), seal.to_string(), signature.clone(), signer.to_string(),
+                WRAP_A_UID.to_string(), WRAP_B_UID.to_string(), item.to_string(), generation, None, None,
+            )
+        };
+
+        assert_eq!(check(&me, &key, &seal_b64, &signer, 4), "same");
+        assert_eq!(check(&me, &[0x43u8; 32], &seal_b64, &signer, 4), "another", "the box opened to another key than the seal holds");
+        let someone = hex::encode(SigningKey::from_bytes(&[4u8; 32]).verifying_key().as_bytes());
+        assert_eq!(check(&me, &key, &seal_b64, &someone, 4), "aside", "not signed by the pinned sharer");
+        assert_eq!(check(&me, &key, &seal_b64, &signer, 5), "aside", "signed for another generation");
+        assert_eq!(check(&me, &key, "not base64!", &signer, 4), "aside");
+        assert_eq!(check(&me, &key[..31], &seal_b64, &signer, 4), "aside");
+        let (no_root, _) = make_recipient();
+        assert_eq!(check(&no_root, &key, &seal_b64, &signer, 4), "aside", "no root on this device");
+        let other_root = make_recipient().0;
+        other_root.import_pq_root(base64::Engine::encode(&b64, [8u8; 32])).unwrap();
+        assert_eq!(check(&other_root, &key, &seal_b64, &signer, 4), "aside", "sealed to another account's key");
+    }
+
+    /// Seals alone: a share with no box gives its key from the seal, under the pinned sharer's
+    /// key, with this account's root or a restored earlier one; nothing for anything else.
+    /// A Note share seal signature's ML-DSA half is checked under the sharer's ML-DSA key as
+    /// the app pinned it, over the digest the Ed25519 half signs: a half that fails sets a seal
+    /// beside a box aside and refuses a seal alone; no half, or no pinned key, leaves the Ed25519
+    /// half deciding.
+    #[test]
+    fn a_note_share_seals_mldsa_half_is_checked_under_the_pinned_key() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let root = [9u8; 32];
+        let (me, _) = make_recipient();
+        me.import_pq_root(base64::Engine::encode(&b64, root)).unwrap();
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let sharer = SigningKey::from_bytes(&[3u8; 32]);
+        let sharer_mldsa = pingolin_crypto::pq_sig::derive_account_mldsa_secret(&[4u8; 32]);
+        let pinned = hex::encode(sharer_mldsa.public_key().unwrap().as_bytes());
+        let other = hex::encode(pingolin_crypto::pq_sig::derive_account_mldsa_secret(&[6u8; 32]).public_key().unwrap().as_bytes());
+        let item = "33333333-3333-4333-8333-333333333333";
+        let id = |s: &str| uuid_to_16_bytes(s).unwrap();
+        let key = [0x42u8; 32];
+        let seal = pingolin_crypto::pq_note_share::seal_note_content_key(&kem, &key, &id(item), 4, &id(WRAP_B_UID)).unwrap();
+        let digest = pingolin_crypto::pq_note_share::note_share_xwing_signature_digest(
+            &id(WRAP_A_UID), &id(WRAP_B_UID), &id(item), 4, &seal, &kem,
+        );
+        let seal_b64 = base64::Engine::encode(&b64, &seal);
+        let signature = hex::encode(sharer.sign(&digest).to_bytes());
+        let signer = hex::encode(sharer.verifying_key().as_bytes());
+        let half = hex::encode(sharer_mldsa.sign(&digest).unwrap());
+        let mut spoilt = hex::decode(&half).unwrap();
+        spoilt[0] ^= 1;
+        let spoilt = hex::encode(spoilt);
+        let check = |half: Option<&str>, pinned: Option<&str>| {
+            me.check_note_share_seal(
+                key.to_vec(), seal_b64.clone(), signature.clone(), signer.clone(), WRAP_A_UID.to_string(),
+                WRAP_B_UID.to_string(), item.to_string(), 4, half.map(str::to_string), pinned.map(str::to_string),
+            )
+        };
+        let open = |half: Option<&str>, pinned: Option<&str>| {
+            me.open_note_share_seal(
+                seal_b64.clone(), signature.clone(), signer.clone(), WRAP_A_UID.to_string(), WRAP_B_UID.to_string(),
+                item.to_string(), 4, half.map(str::to_string), pinned.map(str::to_string),
+            )
+        };
+
+        assert_eq!(check(Some(&half), Some(&pinned)), "same", "both halves verify");
+        assert_eq!(check(Some(&spoilt), Some(&pinned)), "aside", "a spoilt half sets the seal aside");
+        assert_eq!(check(Some(&half), Some(&other)), "aside", "a half by another key");
+        assert_eq!(check(Some(&spoilt), None), "same", "no key pinned: the half is not checked");
+        assert_eq!(check(None, Some(&pinned)), "same", "no half (an older writer): the Ed25519 half decides");
+
+        assert_eq!(open(Some(&half), Some(&pinned)).as_deref(), Some(&key[..]));
+        assert_eq!(open(Some(&spoilt), Some(&pinned)), None, "a seal alone with a spoilt half is refused");
+        assert_eq!(open(None, Some(&pinned)).as_deref(), Some(&key[..]));
+    }
+
+    /// ML-DSA writer: the half a sharer's SDK makes for a Note share seal verifies under the sharer's
+    /// ML-DSA key over the digest its Ed25519 half signs, and a reader with that key pinned takes it.
+    #[test]
+    fn a_note_share_seals_mldsa_half_from_the_sharers_sdk_is_taken_by_a_reader() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (sharer_sdk, _) = make_recipient();
+        let sharer_root = [4u8; 32];
+        assert_eq!(
+            sharer_sdk.note_share_seal_mldsa_half(String::new(), WRAP_A_UID.into(), WRAP_B_UID.into(), WRAP_B_UID.into(), 1, String::new()),
+            None,
+            "nothing without a seal and a key"
+        );
+        sharer_sdk.import_pq_root(base64::Engine::encode(&b64, sharer_root)).unwrap();
+        let root = [9u8; 32];
+        let (me, _) = make_recipient();
+        me.import_pq_root(base64::Engine::encode(&b64, root)).unwrap();
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let sharer = SigningKey::from_bytes(&[3u8; 32]);
+        let item = "33333333-3333-4333-8333-333333333333";
+        let id = |s: &str| uuid_to_16_bytes(s).unwrap();
+        let key = [0x42u8; 32];
+        let seal = pingolin_crypto::pq_note_share::seal_note_content_key(&kem, &key, &id(item), 4, &id(WRAP_B_UID)).unwrap();
+        let digest = pingolin_crypto::pq_note_share::note_share_xwing_signature_digest(
+            &id(WRAP_A_UID), &id(WRAP_B_UID), &id(item), 4, &seal, &kem,
+        );
+        let seal_b64 = base64::Engine::encode(&b64, &seal);
+        let half = sharer_sdk
+            .note_share_seal_mldsa_half(
+                seal_b64.clone(), WRAP_A_UID.into(), WRAP_B_UID.into(), item.into(), 4, hex::encode(kem.as_bytes()),
+            )
+            .expect("a half");
+        let sharer_mldsa = pingolin_crypto::pq_sig::derive_account_mldsa_secret(&sharer_root).public_key().unwrap();
+        assert!(sharer_mldsa.verify(&digest, &hex::decode(&half).unwrap()));
+        assert_eq!(
+            me.check_note_share_seal(
+                key.to_vec(), seal_b64, hex::encode(sharer.sign(&digest).to_bytes()),
+                hex::encode(sharer.verifying_key().as_bytes()), WRAP_A_UID.into(), WRAP_B_UID.into(), item.into(), 4,
+                Some(half), Some(hex::encode(sharer_mldsa.as_bytes())),
+            ),
+            "same"
+        );
+    }
+
+    #[test]
+    fn a_note_share_sealed_alone_gives_its_key_only_under_the_pinned_sharer() {
+        use crypto_secretbox::aead::{Aead, KeyInit};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (root, earlier) = ([9u8; 32], [7u8; 32]);
+        let sharer = SigningKey::from_bytes(&[3u8; 32]);
+        let signer = hex::encode(sharer.verifying_key().as_bytes());
+        let item = "33333333-3333-4333-8333-333333333333";
+        let id = |s: &str| uuid_to_16_bytes(s).unwrap();
+        let key = [0x42u8; 32];
+        let sealed_to = |to_root: &[u8; 32], generation: u32| {
+            let kem = pingolin_crypto::pq::derive_account_xwing_secret(to_root).public_key();
+            let seal = pingolin_crypto::pq_note_share::seal_note_content_key(&kem, &key, &id(item), generation, &id(WRAP_B_UID)).unwrap();
+            let digest = pingolin_crypto::pq_note_share::note_share_xwing_signature_digest(
+                &id(WRAP_A_UID), &id(WRAP_B_UID), &id(item), generation, &seal, &kem,
+            );
+            (base64::Engine::encode(&b64, &seal), hex::encode(sharer.sign(&digest).to_bytes()))
+        };
+        let open = |m: &CryptoManager, (seal, sig): &(String, String), signer: &str, generation: u32| {
+            m.open_note_share_seal(
+                seal.clone(), sig.clone(), signer.to_string(), WRAP_A_UID.to_string(), WRAP_B_UID.to_string(),
+                item.to_string(), generation, None, None,
+            )
+        };
+        let (me, _) = make_recipient();
+        me.import_pq_root(base64::Engine::encode(&b64, root)).unwrap();
+        let mine = sealed_to(&root, 4);
+        assert_eq!(open(&me, &mine, &signer, 4), Some(key.to_vec()));
+        let someone = hex::encode(SigningKey::from_bytes(&[4u8; 32]).verifying_key().as_bytes());
+        assert_eq!(open(&me, &mine, &someone, 4), None, "not signed by the pinned sharer");
+        assert_eq!(open(&me, &mine, &signer, 5), None, "another generation");
+        let (no_root, _) = make_recipient();
+        assert_eq!(open(&no_root, &mine, &signer, 4), None, "no root on this device");
+
+        // Sealed before a reset: opens once the earlier root is restored.
+        let before_reset = sealed_to(&earlier, 4);
+        assert_eq!(open(&me, &before_reset, &signer, 4), None);
+        let wrap = blake3::derive_key(PREVIOUS_IDENTITY_WRAP_CONTEXT, &root);
+        let nonce = [5u8; 24];
+        let ciphertext = XSalsa20Poly1305::new_from_slice(&wrap).unwrap().encrypt(SalsaNonce::from_slice(&nonce), earlier.as_slice()).unwrap();
+        let restored = SealedPreviousIdentity { nonce: base64::Engine::encode(&b64, nonce), ciphertext: base64::Engine::encode(&b64, ciphertext) };
+        assert_eq!(me.import_previous_identity_roots(vec![restored]).unwrap(), 1);
+        assert_eq!(open(&me, &before_reset, &signer, 4), Some(key.to_vec()));
+    }
+
+    #[test]
+    fn a_member_s_seal_is_written_only_to_the_key_they_signed() {
+        let circle_key = [7u8; 32];
+        let (a, a_sharing_hex, a_signing_hex) = make_signer_with_circle(WRAP_CIRCLE, circle_key.to_vec());
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (b, b_pub) = make_recipient();
+        b.generate_signing_keypair();
+        b.import_pq_root(base64::Engine::encode(&b64, [9u8; 32])).unwrap();
+        b.pin_member_keys(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), a_sharing_hex.clone(), a_signing_hex.clone()).unwrap();
+        let b_sharing: [u8; 32] = base64::Engine::decode(&b64, &b_pub).unwrap().try_into().unwrap();
+        let b_signing = b.signing_keypair.read().unwrap().as_ref().unwrap().clone();
+        let b_kem = pingolin_crypto::pq::derive_account_xwing_secret(&[9u8; 32]).public_key();
+        let b_uid = uuid_to_16_bytes(WRAP_B_UID).unwrap();
+        let statement = |by: &SigningKey| {
+            hex::encode(by.sign(&pingolin_crypto::pq::account_kem_key_statement(&b_uid, &b_sharing, &b_kem)).to_bytes())
+        };
+        let seal = |domain: &str, version: i32, sharing: [u8; 32], statement_sig: String| {
+            a.seal_circle_key_for_member(
+                WRAP_CIRCLE.to_string(), version, WRAP_A_UID.to_string(), WRAP_B_UID.to_string(), domain.to_string(),
+                Some(hex::encode(sharing)), Some(hex::encode(b_signing.verifying_key().as_bytes())),
+                Some(hex::encode(b_kem.as_bytes())), Some(statement_sig),
+            )
+            .unwrap()
+        };
+
+        let sealed = seal("pingolin.sig.v1.rotation_member_wrap", 1, b_sharing, statement(&b_signing)).expect("a seal");
+        assert_eq!(hex::decode(&sealed.pq_wrap_hex).unwrap().len(), 1193);
+        let bundle = a
+            .wrap_circle_key_for_member_full(WRAP_CIRCLE.to_string(), b_pub.clone(), WRAP_A_UID.to_string(), WRAP_B_UID.to_string(), String::new())
+            .unwrap();
+        b.store_circle_key_with_seal(
+            WRAP_CIRCLE.to_string(), wrap_encrypted_key_hex(&bundle), bundle.ephemeral_public_key.clone(), 1,
+            WRAP_A_UID.to_string(), WRAP_B_UID.to_string(), Some(bundle.wrap_signature.clone()), Some(a_signing_hex.clone()),
+            Some(sealed.pq_wrap_hex.clone()), Some(sealed.pq_wrap_signature_hex.clone()),
+            None,
+        )
+        .expect("B takes the classical wrap with the seal beside it: the same key");
+
+        let other = SigningKey::from_bytes(&[0x55u8; 32]);
+        assert!(seal("pingolin.sig.v1.rotation_member_wrap", 1, b_sharing, statement(&other)).is_none(), "a key B did not sign");
+        assert!(seal("pingolin.sig.v1.rotation_member_wrap", 1, [3u8; 32], statement(&b_signing)).is_none(), "another sharing key");
+        assert!(seal("pingolin.sig.v1.something_else", 1, b_sharing, statement(&b_signing)).is_none(), "an unknown domain");
+        assert!(seal("pingolin.sig.v1.rotation_member_wrap", 9, b_sharing, statement(&b_signing)).is_none(), "a version not held");
+
+        // A's own copy goes to its root's key, and not without one.
+        let own = |a: &CryptoManager| {
+            a.seal_circle_key_for_member(
+                WRAP_CIRCLE.to_string(), 1, WRAP_A_UID.to_string(), WRAP_A_UID.to_string(),
+                "pingolin.sig.v1.rotation_member_wrap".to_string(), None, None, None, None,
+            )
+            .unwrap()
+        };
+        assert!(own(&a).is_none());
+        a.import_pq_root(base64::Engine::encode(&b64, [5u8; 32])).unwrap();
+        let mine = own(&a).expect("the own copy");
+        let opened = pingolin_crypto::pq_wrap::open_circle_key(
+            &pingolin_crypto::pq::derive_account_xwing_secret(&[5u8; 32]),
+            &hex::decode(&mine.pq_wrap_hex).unwrap(),
+            pingolin_crypto::pq_wrap::CIRCLE_KEY_WRAP_XWING_CONTEXT,
+            &uuid_to_16_bytes(WRAP_CIRCLE).unwrap(),
+            1,
+            &uuid_to_16_bytes(WRAP_A_UID).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(*opened, circle_key);
+    }
+
+    #[test]
+    fn a_seal_beside_the_wrap_must_hold_the_same_key() {
+        use pingolin_crypto::pq_wrap::{
+            seal_circle_key, xwing_wrap_signature_digest, CIRCLE_KEY_WRAP_XWING_CONTEXT,
+            DOMAIN_ROTATION_MEMBER_WRAP_XWING,
+        };
+        let circle_key = [7u8; 32];
+        let (a, a_sharing_hex, a_signing_hex) = make_signer_with_circle(WRAP_CIRCLE, circle_key.to_vec());
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let recipient = |root: Option<u8>| {
+            let (b, b_pub) = make_recipient();
+            if let Some(fill) = root {
+                b.import_pq_root(base64::Engine::encode(&b64, [fill; 32])).unwrap();
+            }
+            b.pin_member_keys(
+                WRAP_CIRCLE.to_string(),
+                WRAP_A_UID.to_string(),
+                a_sharing_hex.clone(),
+                a_signing_hex.clone(),
+            )
+            .unwrap();
+            (b, b_pub)
+        };
+        // A seal of `key` to the X-Wing key of root `root_fill`, signed by `a`.
+        let seal_for = |root_fill: u8, key: [u8; 32], spoil_signature: bool| {
+            let kem = pingolin_crypto::pq::derive_account_xwing_secret(&[root_fill; 32]).public_key();
+            let circle = uuid_to_16_bytes(WRAP_CIRCLE).unwrap();
+            let sender = uuid_to_16_bytes(WRAP_A_UID).unwrap();
+            let to = uuid_to_16_bytes(WRAP_B_UID).unwrap();
+            let seal = seal_circle_key(&kem, &key, CIRCLE_KEY_WRAP_XWING_CONTEXT, &circle, 1, &to).unwrap();
+            let digest = xwing_wrap_signature_digest(
+                DOMAIN_ROTATION_MEMBER_WRAP_XWING, &sender, &to, Some(&circle), None, 1, &seal, &kem,
+            );
+            let mut signature = a.signing_keypair.read().unwrap().as_ref().unwrap().sign(&digest).to_bytes();
+            if spoil_signature {
+                signature[0] ^= 1;
+            }
+            (hex::encode(seal), hex::encode(signature))
+        };
+        let store = |b: &CryptoManager, b_pub: String, seal: (String, String)| {
+            let bundle = a
+                .wrap_circle_key_for_member_full(
+                    WRAP_CIRCLE.to_string(),
+                    b_pub,
+                    WRAP_A_UID.to_string(),
+                    WRAP_B_UID.to_string(),
+                    String::new(),
+                )
+                .unwrap();
+            b.store_circle_key_with_seal(
+                WRAP_CIRCLE.to_string(),
+                wrap_encrypted_key_hex(&bundle),
+                bundle.ephemeral_public_key.clone(),
+                1,
+                WRAP_A_UID.to_string(),
+                WRAP_B_UID.to_string(),
+                Some(bundle.wrap_signature.clone()),
+                Some(a_signing_hex.clone()),
+                Some(seal.0),
+                Some(seal.1),
+                None,
+            )
+        };
+
+        let (b, b_pub) = recipient(Some(1));
+        store(&b, b_pub, seal_for(1, circle_key, false)).unwrap();
+        assert!(b.has_circle_key(WRAP_CIRCLE.to_string()), "the same key under the same signer");
+
+        let (b, b_pub) = recipient(Some(2));
+        assert!(
+            matches!(store(&b, b_pub, seal_for(2, [8u8; 32], false)), Err(MobileError::SignatureInvalid)),
+            "a validly signed seal of another key is a tampered row"
+        );
+        assert!(!b.has_circle_key(WRAP_CIRCLE.to_string()), "and nothing is stored");
+
+        let (b, b_pub) = recipient(Some(3));
+        store(&b, b_pub, seal_for(3, [8u8; 32], true)).unwrap();
+        assert!(b.has_circle_key(WRAP_CIRCLE.to_string()), "an unverified seal is set aside");
+
+        let (b, b_pub) = recipient(None);
+        store(&b, b_pub, seal_for(4, [8u8; 32], false)).unwrap();
+        assert!(b.has_circle_key(WRAP_CIRCLE.to_string()), "without the root the seal is set aside");
+    }
+
+    /// Seals alone: a copy with no classical wrap, only the seal, is taken under the signer the
+    /// classical path would use, and refused when it does not verify or open, or when nothing
+    /// vouches for its signer.
+    #[test]
+    fn a_seal_alone_is_taken_under_the_signer_a_wrap_would_need() {
+        use pingolin_crypto::pq_wrap::{
+            seal_circle_key, xwing_wrap_signature_digest, CIRCLE_KEY_WRAP_XWING_CONTEXT,
+            DOMAIN_ROTATION_MEMBER_WRAP_XWING,
+        };
+        let circle_key = [7u8; 32];
+        let (a, a_sharing_hex, a_signing_hex) = make_signer_with_circle(WRAP_CIRCLE, circle_key.to_vec());
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let recipient = |root: Option<u8>, pin: bool| {
+            let (b, _) = make_recipient();
+            if let Some(fill) = root {
+                b.import_pq_root(base64::Engine::encode(&b64, [fill; 32])).unwrap();
+            }
+            if pin {
+                b.pin_member_keys(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), a_sharing_hex.clone(), a_signing_hex.clone())
+                    .unwrap();
+            }
+            b
+        };
+        let seal_for = |root_fill: u8, key: [u8; 32], spoil_signature: bool| {
+            let kem = pingolin_crypto::pq::derive_account_xwing_secret(&[root_fill; 32]).public_key();
+            let circle = uuid_to_16_bytes(WRAP_CIRCLE).unwrap();
+            let sender = uuid_to_16_bytes(WRAP_A_UID).unwrap();
+            let to = uuid_to_16_bytes(WRAP_B_UID).unwrap();
+            let seal = seal_circle_key(&kem, &key, CIRCLE_KEY_WRAP_XWING_CONTEXT, &circle, 1, &to).unwrap();
+            let digest = xwing_wrap_signature_digest(DOMAIN_ROTATION_MEMBER_WRAP_XWING, &sender, &to, Some(&circle), None, 1, &seal, &kem);
+            let mut signature = a.signing_keypair.read().unwrap().as_ref().unwrap().sign(&digest).to_bytes();
+            if spoil_signature {
+                signature[0] ^= 1;
+            }
+            (hex::encode(seal), hex::encode(signature))
+        };
+        let take = |b: &CryptoManager, seal: (String, String), offered: Option<String>| {
+            b.store_circle_key_with_seal(
+                WRAP_CIRCLE.to_string(), String::new(), String::new(), 1, WRAP_A_UID.to_string(),
+                WRAP_B_UID.to_string(), None, offered, Some(seal.0), Some(seal.1),
+                None,
+            )
+        };
+        let held = |b: &CryptoManager| b.get_circle_key_version(WRAP_CIRCLE, 1).ok().map(|k| k.to_vec());
+
+        let b = recipient(Some(1), true);
+        take(&b, seal_for(1, circle_key, false), None).expect("a pinned sender's seal alone");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+
+        let b = recipient(Some(2), true);
+        assert!(matches!(take(&b, seal_for(2, circle_key, true), None), Err(MobileError::SignatureInvalid)), "a spoilt signature");
+        assert!(held(&b).is_none());
+
+        // One that does not open here reads as a wrap made for a key this device does not hold.
+        let b = recipient(None, true);
+        assert!(matches!(take(&b, seal_for(3, circle_key, false), None), Err(MobileError::DecryptionFailed)), "no root");
+        assert!(held(&b).is_none());
+
+        let b = recipient(Some(4), true);
+        assert!(matches!(take(&b, seal_for(5, circle_key, false), None), Err(MobileError::DecryptionFailed)), "sealed to another root");
+
+        // A circle with pins takes no seal from a signer it has not pinned, offered key or not.
+        let b = recipient(Some(6), false);
+        b.pin_member_keys(WRAP_CIRCLE.to_string(), WRAP_B_UID.to_string(), hex::encode([9u8; 32]), hex::encode([9u8; 32])).ok();
+        assert!(matches!(take(&b, seal_for(6, circle_key, false), Some(a_signing_hex.clone())), Err(MobileError::SignatureInvalid)));
+
+        // A first contact (no pins at all): the offered signer, on trust, as a classical first contact.
+        let b = recipient(Some(7), false);
+        take(&b, seal_for(7, circle_key, false), Some(a_signing_hex.clone())).expect("a first contact");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+        let b = recipient(Some(8), false);
+        take(&b, seal_for(8, circle_key, false), None).expect("a first contact with no signer offered, on trust");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+
+        // Neither a wrap nor a seal.
+        let b = recipient(Some(9), true);
+        assert!(matches!(
+            b.store_circle_key_with_seal(WRAP_CIRCLE.to_string(), String::new(), String::new(), 1, WRAP_A_UID.to_string(),
+                WRAP_B_UID.to_string(), None, None, None, None, None),
+            Err(MobileError::InvalidInput(_))
+        ));
+    }
+
+    /// A circle's first key as a seal alone: only under the confirmed sender's key, only
+    /// when it opens the circle's name, never over a key already held.
+    #[test]
+    fn a_first_key_as_a_seal_alone_comes_only_from_the_confirmed_sender() {
+        use pingolin_crypto::pq_wrap::{
+            seal_circle_key, xwing_wrap_signature_digest, CIRCLE_KEY_WRAP_XWING_CONTEXT, DOMAIN_CIRCLE_MEMBER_WRAP_XWING,
+        };
+        let circle_key = [7u8; 32];
+        let (a, _a_sharing_hex, a_signing_hex) = make_signer_with_circle(WRAP_CIRCLE, circle_key.to_vec());
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let name = a.encrypt_data_v2(WRAP_CIRCLE.to_string(), "Family".to_string(), "name".to_string()).unwrap();
+        let seal_for = |key: [u8; 32]| {
+            let kem = pingolin_crypto::pq::derive_account_xwing_secret(&[3u8; 32]).public_key();
+            let circle = uuid_to_16_bytes(WRAP_CIRCLE).unwrap();
+            let sender = uuid_to_16_bytes(WRAP_A_UID).unwrap();
+            let to = uuid_to_16_bytes(WRAP_B_UID).unwrap();
+            let seal = seal_circle_key(&kem, &key, CIRCLE_KEY_WRAP_XWING_CONTEXT, &circle, 1, &to).unwrap();
+            let digest = xwing_wrap_signature_digest(DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &sender, &to, Some(&circle), None, 1, &seal, &kem);
+            let signature = a.signing_keypair.read().unwrap().as_ref().unwrap().sign(&digest).to_bytes();
+            (hex::encode(seal), hex::encode(signature))
+        };
+        let fresh = || {
+            let (b, _) = make_recipient();
+            b.import_pq_root(base64::Engine::encode(&b64, [3u8; 32])).unwrap();
+            b
+        };
+        let first = |b: &CryptoManager, seal: (String, String), confirmed: String, sealed_name: Option<EncryptedData>| {
+            b.store_first_circle_key_from_seal(
+                WRAP_CIRCLE.to_string(), 1, WRAP_A_UID.to_string(), WRAP_B_UID.to_string(), seal.0, seal.1, confirmed, sealed_name,
+                None,
+            )
+        };
+
+        let b = fresh();
+        first(&b, seal_for(circle_key), a_signing_hex.clone(), Some(name.clone())).expect("the confirmed sender's first key");
+        assert_eq!(b.get_circle_key_version(WRAP_CIRCLE, 1).unwrap().to_vec(), circle_key.to_vec());
+        assert!(matches!(first(&b, seal_for(circle_key), a_signing_hex.clone(), None), Err(MobileError::InvalidInput(_))), "never over a held key");
+
+        let b = fresh();
+        let stranger = hex::encode(SigningKey::from_bytes(&[0x66u8; 32]).verifying_key().as_bytes());
+        assert!(matches!(first(&b, seal_for(circle_key), stranger, None), Err(MobileError::SignatureInvalid)), "another signer");
+        assert!(!b.has_circle_key(WRAP_CIRCLE.to_string()));
+
+        let b = fresh();
+        assert!(matches!(first(&b, seal_for([9u8; 32]), a_signing_hex.clone(), Some(name.clone())), Err(MobileError::DecryptionFailed)),
+            "a key that does not open the circle's name");
+        assert!(!b.has_circle_key(WRAP_CIRCLE.to_string()));
+    }
+
     #[test]
     fn store_circle_key_accepts_signed_wrap_from_pinned_signer() {
         let circle_key = vec![7u8; 32];
@@ -11590,7 +14334,7 @@ mod tests {
         recipient_arr.copy_from_slice(&recipient_bytes);
         let recipient_public = PublicKey::from(recipient_arr);
 
-        let eph_secret = StaticSecret::random_from_rng(OsRng);
+        let eph_secret = crate::os_rng::random_static_secret();
         let eph_public = PublicKey::from(&eph_secret);
         let shared = eph_secret.diffie_hellman(&recipient_public);
         let wrapping_key = blake3::derive_key("pingolin.circle_key_wrap", shared.as_bytes());
@@ -11761,6 +14505,366 @@ impl CryptoManager {
     /// `adopt_personal_key`: nothing else may replace a held personal key with
     /// a different one, and a replaced one is retired, not lost.
     #[allow(clippy::too_many_arguments)]
+    /// Post-quantum: the personal key `key` (version `key_version`) sealed to this account's
+    /// own X-Wing key, from the root, under
+    /// `PERSONAL_KEY_COPY_XWING_CONTEXT` for the nil UUID and `user_id`, with this account's
+    /// signature over the seal under the member wrap domain with `.xwing`, as the classical copy
+    /// is signed under the member wrap domain, and that signature's ML-DSA half when the
+    /// ML-DSA key derives. None without the root or the signing key.
+    fn seal_personal_copy(&self, user_id: &str, key_version: i32, key: &[u8]) -> Option<(String, String, Option<String>)> {
+        use pingolin_crypto::pq_wrap::{
+            seal_circle_key, xwing_wrap_signature_digest, DOMAIN_CIRCLE_MEMBER_WRAP_XWING,
+            PERSONAL_KEY_COPY_XWING_CONTEXT,
+        };
+        let me = uuid_to_16_bytes(user_id).ok()?;
+        let slot = uuid_to_16_bytes(PERSONAL_KEY_ID).ok()?;
+        let version = u32::try_from(key_version).ok()?;
+        let key: [u8; 32] = key.try_into().ok()?;
+        let key = Zeroizing::new(key);
+        let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let seal = seal_circle_key(&kem, &key, PERSONAL_KEY_COPY_XWING_CONTEXT, &slot, version, &me).ok()?;
+        let digest =
+            xwing_wrap_signature_digest(DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &me, &me, Some(&slot), None, version, &seal, &kem);
+        let signature = {
+            let signing = self.signing_keypair.read().unwrap_or_else(|e| e.into_inner());
+            signing.as_ref()?.sign(&digest)
+        };
+        Some((hex::encode(&seal), hex::encode(signature.to_bytes()), Self::mldsa_half(&root, &digest)))
+    }
+
+    /// The ML-DSA half of a signature over `digest`, by the account's ML-DSA key from `root`, hex.
+    /// None if the key does not derive or sign: the Ed25519 half then goes alone, as before
+    /// hybrid signatures.
+    fn mldsa_half(root: &[u8; 32], digest: &[u8]) -> Option<String> {
+        let secret = pingolin_crypto::pq_sig::derive_account_mldsa_secret(root);
+        match secret.sign(digest) {
+            Ok(half) => Some(hex::encode(half)),
+            Err(e) => {
+                tracing::warn!("ML-DSA half not made: {}", e);
+                None
+            }
+        }
+    }
+
+    /// Whether an X-Wing seal's signature verifies under `signer_hex` (the rotation or member
+    /// domain), over the digest that covers this account's own X-Wing key, with its ML-DSA half
+    /// (`mldsa_hex`) under the signer's ML-DSA key when one is known here
+    /// (`seal_signer_mldsa_key`). False without the root.
+    #[allow(clippy::too_many_arguments)]
+    fn xwing_seal_signed_by(
+        &self,
+        seal_hex: &str,
+        signature_hex: &str,
+        mldsa_hex: Option<&str>,
+        signer_hex: &str,
+        sender_user_id: &str,
+        recipient_user_id: &str,
+        circle_id: &str,
+        key_version: i32,
+    ) -> bool {
+        let Some(root) = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref().cloned() else {
+            return false;
+        };
+        // From the version the circle's records show a signer writing pairs, a seal needs its half.
+        if self.half_missing_where_required(mldsa_hex, circle_id, key_version) {
+            return false;
+        }
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let mldsa_key =
+            mldsa_hex.and_then(|_| self.seal_signer_mldsa_key(&root, sender_user_id, recipient_user_id, circle_id, signer_hex));
+        Self::xwing_seal_signed_for(
+            seal_hex, signature_hex, mldsa_hex, mldsa_key.as_ref(), signer_hex, sender_user_id, recipient_user_id,
+            circle_id, key_version, &kem,
+        )
+    }
+
+    /// The ML-DSA key a seal signature's ML-DSA half must verify under (post-quantum signatures):
+    /// for this account's own copy, its own, from `root`
+    /// (the root the copy opens with); for another member's, the one pinned for them in this
+    /// circle (`pinned_mldsa_key`), never a served one. `None` when none is known here: the half
+    /// is then not checked, and the seal stands on its Ed25519 half as one without a half does.
+    fn seal_signer_mldsa_key(
+        &self,
+        root: &[u8; 32],
+        sender_user_id: &str,
+        recipient_user_id: &str,
+        circle_id: &str,
+        signer_hex: &str,
+    ) -> Option<pingolin_crypto::pq_sig::MlDsaPublicKey> {
+        let same_id = |a: &str, b: &str| canonical_id("", a).ok().map_or(false, |a| canonical_id("", b).ok() == Some(a));
+        if same_id(sender_user_id, recipient_user_id) {
+            return pingolin_crypto::pq_sig::derive_account_mldsa_secret(root).public_key().ok();
+        }
+        self.pinned_mldsa_key_with(circle_id, sender_user_id, signer_hex)
+    }
+
+    /// Requiring the pair: a seal of a circle's key at `key_version`
+    /// with no ML-DSA half, where the circle's records show a signer who writes pairs at or below
+    /// that version (`pairs_required`): refused as a seal whose signature fails.
+    fn half_missing_where_required(&self, mldsa_hex: Option<&str>, circle_id: &str, key_version: i32) -> bool {
+        let missing = mldsa_hex.map_or(true, |h| h.trim().is_empty());
+        missing && u32::try_from(key_version).is_ok_and(|version| self.pairs_required(circle_id, version))
+    }
+
+    /// Whether a seal signature's ML-DSA half stands beside an Ed25519 half that verified over
+    /// `digest`: no half, or no ML-DSA key known for the signer, leaves the Ed25519 half
+    /// alone deciding; a half under a known key must verify over the same digest.
+    fn seal_mldsa_half_stands(
+        digest: &[u8],
+        mldsa_hex: Option<&str>,
+        mldsa_key: Option<&pingolin_crypto::pq_sig::MlDsaPublicKey>,
+    ) -> bool {
+        match (mldsa_hex.filter(|h| !h.is_empty()), mldsa_key) {
+            (Some(half), Some(key)) => hex::decode(half).map_or(false, |half| key.verify(digest, &half)),
+            _ => true,
+        }
+    }
+
+    /// Whether an X-Wing seal's signature verifies under `signer_hex` (the rotation or member
+    /// domain) over the digest that covers `kem`, the X-Wing key it was sealed to, and its ML-DSA
+    /// half under `mldsa_key` over the same digest (`seal_mldsa_half_stands`).
+    #[allow(clippy::too_many_arguments)]
+    fn xwing_seal_signed_for(
+        seal_hex: &str,
+        signature_hex: &str,
+        mldsa_hex: Option<&str>,
+        mldsa_key: Option<&pingolin_crypto::pq_sig::MlDsaPublicKey>,
+        signer_hex: &str,
+        sender_user_id: &str,
+        recipient_user_id: &str,
+        circle_id: &str,
+        key_version: i32,
+        kem: &pingolin_crypto::pq::XWingPublicKey,
+    ) -> bool {
+        use pingolin_crypto::pq_wrap::{
+            xwing_wrap_signature_digest, DOMAIN_CIRCLE_MEMBER_WRAP_XWING, DOMAIN_ROTATION_MEMBER_WRAP_XWING,
+        };
+        (|| -> Option<bool> {
+            let circle_id = if names_a_personal_slot(circle_id) { PERSONAL_KEY_ID } else { circle_id };
+            let signer: [u8; 32] = hex::decode(signer_hex).ok()?.try_into().ok()?;
+            let signer = VerifyingKey::from_bytes(&signer).ok()?;
+            let seal = hex::decode(seal_hex).ok()?;
+            let signature: [u8; 64] = hex::decode(signature_hex).ok()?.try_into().ok()?;
+            let signature = Signature::from_bytes(&signature);
+            let sender = uuid_to_16_bytes(sender_user_id).ok()?;
+            let recipient = uuid_to_16_bytes(recipient_user_id).ok()?;
+            let circle = uuid_to_16_bytes(circle_id).ok()?;
+            let version = u32::try_from(key_version).ok()?;
+            Some([DOMAIN_ROTATION_MEMBER_WRAP_XWING, DOMAIN_CIRCLE_MEMBER_WRAP_XWING].iter().any(|domain| {
+                let digest = xwing_wrap_signature_digest(domain, &sender, &recipient, Some(&circle), None, version, &seal, kem);
+                signer.verify_strict(&digest, &signature).is_ok() && Self::seal_mldsa_half_stands(&digest, mldsa_hex, mldsa_key)
+            }))
+        })()
+        .unwrap_or(false)
+    }
+
+    /// [`Self::personal_key_verdict`] for a copy that is an X-Wing seal alone.
+    fn personal_key_verdict_from_seal(
+        &self,
+        user_id: &str,
+        seal_hex: &str,
+        seal_signature_hex: &str,
+        seal_mldsa_hex: Option<&str>,
+        key_version: i32,
+        recorded_pseudonym: &str,
+    ) -> PersonalKeyVerdict {
+        use PersonalKeyVerdict as V;
+        if user_id.is_empty() || !(1..=1_000_000).contains(&key_version) || seal_hex.is_empty() {
+            return V::Malformed;
+        }
+        let recorded = recorded_pseudonym.trim().to_ascii_lowercase();
+        if recorded.is_empty() {
+            return V::NothingRecorded;
+        }
+        let (in_use_matches, retired_matches) = {
+            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
+            let mut found = (false, false);
+            for slot in [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT] {
+                for (version, key) in keys.get(&CircleKey::of(&slot)).into_iter().flatten() {
+                    if user_pseudonym_for_key(key, user_id).as_deref() == Some(recorded.as_str()) {
+                        if *version >= 1 {
+                            found.0 = true;
+                        } else {
+                            found.1 = true;
+                        }
+                    }
+                }
+            }
+            found
+        };
+        if in_use_matches {
+            return V::OwnCopyMatches;
+        }
+        if retired_matches {
+            return V::RetiredKey;
+        }
+        let Ok(own_signing_hex) = self.signing_public_key_hex() else {
+            return V::NoSigningKey;
+        };
+        if seal_signature_hex.is_empty() {
+            tracing::warn!("personal key: the server's sealed copy is unsigned; refused");
+            return V::Unsigned;
+        }
+        if !self.xwing_seal_signed_by(seal_hex, seal_signature_hex, seal_mldsa_hex, &own_signing_hex, user_id, user_id, PERSONAL_KEY_ID, key_version) {
+            tracing::warn!("personal key: the server's sealed copy is not signed by this account; refused");
+            return V::SignatureInvalid;
+        }
+        let Some(key) = self.open_xwing_seal_on_trust(seal_hex, user_id, PERSONAL_KEY_ID, key_version) else {
+            return V::CannotOpen;
+        };
+        let served_is_retired = {
+            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
+            [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT].iter().any(|slot| {
+                keys.get(&CircleKey::of(slot)).map_or(false, |versions| {
+                    versions.iter().any(|(version, held)| *version < 1 && ct_eq(held, &key[..]))
+                })
+            })
+        };
+        if served_is_retired {
+            return V::RetiredKey;
+        }
+        if user_pseudonym_for_key(&key[..], user_id).as_deref() != Some(recorded.as_str()) {
+            return V::PseudonymMismatch;
+        }
+        let newer_held = self
+            .circle_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&CircleKey::of(PERSONAL_KEY_ID))
+            .map_or(false, |versions| versions.keys().any(|v| *v > key_version));
+        if newer_held {
+            return V::NewerVersionHeld;
+        }
+        let last = self.personal_provenance.read().unwrap_or_else(|e| e.into_inner()).last_adoption;
+        if last.map_or(false, |at| current_unix_secs().saturating_sub(at) < PERSONAL_ADOPTION_INTERVAL_SECS) {
+            return V::TooSoon;
+        }
+        V::Adopt
+    }
+
+    /// A seal made before an email reset: the key it holds and the X-Wing key it was sealed
+    /// to, opened with the root of an earlier identity restored here
+    /// (`import_previous_identity_roots`), as the classical path opens a wrap with a recovered
+    /// identity. Its signature is not checked here. Only after the current root has failed.
+    fn open_xwing_seal_with_earlier_root(
+        &self,
+        seal_hex: &str,
+        recipient_user_id: &str,
+        circle_id: &str,
+        key_version: i32,
+    ) -> Option<(Zeroizing<[u8; 32]>, pingolin_crypto::pq::XWingPublicKey, Option<pingolin_crypto::pq_sig::MlDsaPublicKey>)> {
+        use pingolin_crypto::pq_wrap::{open_circle_key, CIRCLE_KEY_WRAP_XWING_CONTEXT, PERSONAL_KEY_COPY_XWING_CONTEXT};
+        let (context, circle_id) = if names_a_personal_slot(circle_id) {
+            (PERSONAL_KEY_COPY_XWING_CONTEXT, PERSONAL_KEY_ID)
+        } else {
+            (CIRCLE_KEY_WRAP_XWING_CONTEXT, circle_id)
+        };
+        let seal = hex::decode(seal_hex).ok()?;
+        let recipient = uuid_to_16_bytes(recipient_user_id).ok()?;
+        let circle = uuid_to_16_bytes(circle_id).ok()?;
+        let version = u32::try_from(key_version).ok()?;
+        let roots = self.previous_roots.read().unwrap_or_else(|e| e.into_inner());
+        roots.iter().find_map(|root| {
+            let secret = pingolin_crypto::pq::derive_account_xwing_secret(root);
+            let key = open_circle_key(&secret, &seal, context, &circle, version, &recipient).ok()?;
+            // That identity's own ML-DSA key, for a copy it signed itself.
+            let mldsa = pingolin_crypto::pq_sig::derive_account_mldsa_secret(root).public_key().ok();
+            Some((key, secret.public_key(), mldsa))
+        })
+    }
+
+    /// The key an X-Wing seal holds, opened with this device's root without checking its
+    /// signature: for a first contact with no signer offered only (nobody in the circle pinned
+    /// here), taken on trust as an unsigned classical first contact is.
+    fn open_xwing_seal_on_trust(
+        &self,
+        seal_hex: &str,
+        recipient_user_id: &str,
+        circle_id: &str,
+        key_version: i32,
+    ) -> Option<Zeroizing<[u8; 32]>> {
+        use pingolin_crypto::pq_wrap::{open_circle_key, CIRCLE_KEY_WRAP_XWING_CONTEXT, PERSONAL_KEY_COPY_XWING_CONTEXT};
+        let (context, circle_id) = if names_a_personal_slot(circle_id) {
+            (PERSONAL_KEY_COPY_XWING_CONTEXT, PERSONAL_KEY_ID)
+        } else {
+            (CIRCLE_KEY_WRAP_XWING_CONTEXT, circle_id)
+        };
+        let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
+        let secret = pingolin_crypto::pq::derive_account_xwing_secret(&root);
+        let seal = hex::decode(seal_hex).ok()?;
+        let recipient = uuid_to_16_bytes(recipient_user_id).ok()?;
+        let circle = uuid_to_16_bytes(circle_id).ok()?;
+        let version = u32::try_from(key_version).ok()?;
+        open_circle_key(&secret, &seal, context, &circle, version, &recipient).ok()
+    }
+
+    /// The circle key an X-Wing seal holds (post-quantum),
+    /// if this device holds the account
+    /// root, the seal's signature verifies under `signer_hex` (the rotation or
+    /// member domain, as with classical wraps) over pingolin-crypto's
+    /// `xwing_wrap_signature_digest`, which covers this account's own X-Wing
+    /// key, and it opens for this circle, version and recipient.
+    #[allow(clippy::too_many_arguments)]
+    fn open_xwing_wrap(
+        &self,
+        seal_hex: &str,
+        signature_hex: &str,
+        mldsa_hex: Option<&str>,
+        signer_hex: Option<&str>,
+        sender_user_id: &str,
+        recipient_user_id: &str,
+        circle_id: &str,
+        key_version: i32,
+    ) -> Option<Zeroizing<[u8; 32]>> {
+        use pingolin_crypto::pq_wrap::{
+            open_circle_key, xwing_wrap_signature_digest, CIRCLE_KEY_WRAP_XWING_CONTEXT,
+            DOMAIN_CIRCLE_MEMBER_WRAP_XWING, DOMAIN_ROTATION_MEMBER_WRAP_XWING, PERSONAL_KEY_COPY_XWING_CONTEXT,
+        };
+        // The signer's ML-DSA key, looked up under the circle as the app names it.
+        let pin_circle = circle_id;
+        // From the version the circle's records show a signer writing pairs, a seal needs its half.
+        if self.half_missing_where_required(mldsa_hex, pin_circle, key_version) {
+            return None;
+        }
+        // The account's own copy of its personal key (any spelling of its slot) is sealed for
+        // the nil UUID under its own context; a circle's under the circle context.
+        let personal = names_a_personal_slot(circle_id);
+        let (context, circle_id) = if personal {
+            (PERSONAL_KEY_COPY_XWING_CONTEXT, PERSONAL_KEY_ID)
+        } else {
+            (CIRCLE_KEY_WRAP_XWING_CONTEXT, circle_id)
+        };
+        let signer: [u8; 32] = hex::decode(signer_hex?).ok()?.try_into().ok()?;
+        let signer = VerifyingKey::from_bytes(&signer).ok()?;
+        let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
+        let signer_hex = hex::encode(signer.to_bytes());
+        let mldsa_key =
+            mldsa_hex.and_then(|_| self.seal_signer_mldsa_key(&root, sender_user_id, recipient_user_id, pin_circle, &signer_hex));
+        let secret = pingolin_crypto::pq::derive_account_xwing_secret(&root);
+        let kem = secret.public_key();
+        let seal = hex::decode(seal_hex).ok()?;
+        let signature: [u8; 64] = hex::decode(signature_hex).ok()?.try_into().ok()?;
+        let signature = Signature::from_bytes(&signature);
+        let sender = uuid_to_16_bytes(sender_user_id).ok()?;
+        let recipient = uuid_to_16_bytes(recipient_user_id).ok()?;
+        let circle = uuid_to_16_bytes(circle_id).ok()?;
+        let version = u32::try_from(key_version).ok()?;
+        let verified = [DOMAIN_ROTATION_MEMBER_WRAP_XWING, DOMAIN_CIRCLE_MEMBER_WRAP_XWING]
+            .iter()
+            .any(|domain| {
+                let digest = xwing_wrap_signature_digest(
+                    domain, &sender, &recipient, Some(&circle), None, version, &seal, &kem,
+                );
+                signer.verify_strict(&digest, &signature).is_ok()
+                    && Self::seal_mldsa_half_stands(&digest, mldsa_hex, mldsa_key.as_ref())
+            });
+        if !verified {
+            return None;
+        }
+        open_circle_key(&secret, &seal, context, &circle, version, &recipient).ok()
+    }
+
     fn store_circle_key_inner(
         &self,
         circle_id: String,
@@ -11772,6 +14876,7 @@ impl CryptoManager {
         wrap_signature_hex: Option<String>,
         sender_signing_pubkey_hex: Option<String>,
         may_replace_personal: bool,
+        pq_wrap: Option<(String, String, Option<String>)>,
     ) -> Result<(), MobileError> {
         tracing::debug!("store_circle_key called for circle_id: {}, version: {}", circle_id, key_version);
 
@@ -11800,6 +14905,20 @@ impl CryptoManager {
                 tracing::warn!("store_circle_key: REFUSING a wrap into a personal key slot that is not this account's own");
                 return Err(MobileError::SignatureInvalid);
             }
+        }
+
+        // Post-quantum, seals alone: a copy that is an X-Wing
+        // seal with no classical wrap beside it.
+        if encrypted_key.is_empty() && sender_public_key.is_empty() {
+            return self.store_seal_alone(
+                circle_id,
+                key_version,
+                sender_user_id,
+                recipient_user_id,
+                sender_signing_pubkey_hex,
+                may_replace_personal,
+                pq_wrap,
+            );
         }
 
         // Get our private key (borrow via RwLock guard to avoid cloning secret key material)
@@ -11899,6 +15018,9 @@ impl CryptoManager {
         // for an identity this device does not hold: nothing is stored
         // (DecryptionFailed, the state before a restore).
         let mut own_signature_failed = false;
+        // The signer key the classical wrap verified under, if it did: an
+        // X-Wing seal beside it is checked under the same key.
+        let mut signer_used: Option<String> = None;
 
         // true = the wrap is proven to come from a signer we trust for this
         // circle: ourselves, or a member pinned in it.
@@ -11910,6 +15032,7 @@ impl CryptoManager {
                         &own_hex, &sig_hex, &sender_user_id, &recipient_user_id,
                         &circle_id, key_version as u32, &eph_hex, &nonce_hex, &ct_hex,
                     )? {
+                        signer_used = Some(own_hex.clone());
                         true
                     } else {
                         own_signature_failed = true;
@@ -11942,6 +15065,7 @@ impl CryptoManager {
                 );
                 return Err(MobileError::SignatureInvalid);
             }
+            signer_used = Some(pinned_hex.clone());
             true
         } else {
             // Unpinned (circle, sender_user_id). Whether we trust it turns on
@@ -12000,6 +15124,7 @@ impl CryptoManager {
                     );
                     return Err(MobileError::SignatureInvalid);
                 }
+                signer_used = Some(signer_hex);
             } else {
                 // No signature / no signer key on true first contact: a genuine
                 // legacy wrap is indistinguishable from a stripped one here, and a
@@ -12158,7 +15283,211 @@ impl CryptoManager {
         // The unwrap is done: release our private key's read guard before
         // anything below persists (persist_keys reads that lock again).
         drop(guard);
+        // Post-quantum: an X-Wing seal beside the classical wrap must hold the
+        // same key, under the signer the classical wrap verified under. The
+        // classical wrap is the source of truth for now, so a seal that does
+        // not verify or open is set aside; one that opens to another key is a
+        // tampered row, refused.
+        if let Some((seal_hex, seal_sig_hex, seal_mldsa_hex)) = pq_wrap.as_ref().filter(|(s, g, _)| !s.is_empty() && !g.is_empty()) {
+            match self.open_xwing_wrap(
+                seal_hex, seal_sig_hex, seal_mldsa_hex.as_deref(), signer_used.as_deref(), &sender_user_id,
+                &recipient_user_id, &circle_id, key_version,
+            ) {
+                Some(sealed_key) if ct_eq(&sealed_key[..], &decrypted[..]) => {}
+                Some(_) => {
+                    tracing::warn!(
+                        "store_circle_key: REFUSING circle {} v{}: its X-Wing seal holds another key",
+                        circle_id, key_version
+                    );
+                    return Err(MobileError::SignatureInvalid);
+                }
+                None => {
+                    tracing::warn!(
+                        "store_circle_key: X-Wing seal for circle {} v{} set aside (no root, no verified signer, or it does not open)",
+                        circle_id, key_version
+                    );
+                }
+            }
+        }
 
+        self.store_opened_circle_key(
+            circle_id,
+            key_version,
+            decrypted,
+            authenticated,
+            authenticated_by_previous,
+            opened_by_previous,
+            is_self_wrap,
+            may_replace_personal,
+            has_sig,
+            has_signer,
+        )
+    }
+
+    /// A copy that is an X-Wing seal alone, opened under the signer the classical path
+    /// would use for the same copy: this account's own signing key for its own copy, the pinned
+    /// key of a pinned sender, and for a sender not pinned only on a circle with no pins (a first
+    /// contact, taken on trust as the classical one is): under the key offered beside it, or with
+    /// none offered opened without a check, as an unsigned classical first contact is taken. A
+    /// seal that does not verify or open is refused: with no classical wrap beside it, nothing
+    /// else could stand for it. Then every rule a classical copy meets (`store_opened_circle_key`).
+    #[allow(clippy::too_many_arguments)]
+    fn store_seal_alone(
+        &self,
+        circle_id: String,
+        key_version: i32,
+        sender_user_id: String,
+        recipient_user_id: String,
+        sender_signing_pubkey_hex: Option<String>,
+        may_replace_personal: bool,
+        pq_wrap: Option<(String, String, Option<String>)>,
+    ) -> Result<(), MobileError> {
+        let Some((seal_hex, seal_sig_hex, seal_mldsa_hex)) = pq_wrap.filter(|(s, g, _)| !s.is_empty() && !g.is_empty()) else {
+            return Err(MobileError::InvalidInput("a copy is a classical wrap or an X-Wing seal".to_string()));
+        };
+        let same_id = |a: &str, b: &str| canonical_id("", a).ok().map_or(false, |a| canonical_id("", b).ok() == Some(a));
+        let is_self_wrap = !sender_user_id.is_empty() && same_id(&sender_user_id, &recipient_user_id);
+        let (signer_hex, authenticated): (Option<String>, bool) = if is_self_wrap {
+            match self.signing_public_key_hex() {
+                Ok(own) => (Some(own), true),
+                Err(_) => {
+                    tracing::warn!("store_circle_key: our own sealed copy of circle {} v{} needs our signing key", circle_id, key_version);
+                    return Err(MobileError::SignatureInvalid);
+                }
+            }
+        } else {
+            if sender_user_id.is_empty() {
+                return Err(MobileError::SignatureInvalid);
+            }
+            let pin = member_pin_key(&circle_id, &sender_user_id)?;
+            let pinned = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner()).get(&pin).map(|p| p.signing_pubkey_hex.clone());
+            match pinned {
+                Some(pinned) => (Some(pinned), true),
+                None => {
+                    let circle_has_pin = {
+                        let circle = canonical_id("circle_id", &circle_id).unwrap_or_else(|_| circle_id.clone());
+                        let prefix = format!("{}:", circle);
+                        self.pinned_keys.read().unwrap_or_else(|e| e.into_inner()).keys().any(|k| k.starts_with(&prefix))
+                    };
+                    if circle_has_pin {
+                        tracing::warn!(
+                            "store_circle_key: REJECTING a sealed copy of circle {} v{} from a signer not pinned here",
+                            circle_id, key_version
+                        );
+                        return Err(MobileError::SignatureInvalid);
+                    }
+                    (sender_signing_pubkey_hex.filter(|s| !s.is_empty()), false)
+                }
+            }
+        };
+        let opened = match signer_hex.as_deref() {
+            Some(signer) => self.open_xwing_wrap(
+                &seal_hex, &seal_sig_hex, seal_mldsa_hex.as_deref(), Some(signer), &sender_user_id, &recipient_user_id,
+                &circle_id, key_version,
+            ),
+            None => self.open_xwing_seal_on_trust(&seal_hex, &recipient_user_id, &circle_id, key_version),
+        };
+        if let Some(key) = opened {
+            return self.store_opened_circle_key(
+                circle_id,
+                key_version,
+                Zeroizing::new(key.to_vec()),
+                authenticated,
+                false,
+                None,
+                is_self_wrap,
+                may_replace_personal,
+                true,
+                true,
+            );
+        }
+        // A seal that opens with the current root but is not signed as it must be is refused.
+        if self.open_xwing_seal_on_trust(&seal_hex, &recipient_user_id, &circle_id, key_version).is_some() {
+            tracing::warn!(
+                "store_circle_key: REFUSING a sealed copy of circle {} v{}: its signature does not verify",
+                circle_id, key_version
+            );
+            return Err(MobileError::SignatureInvalid);
+        }
+        // One that does not open with it was sealed for another X-Wing key: before an email
+        // reset, if an earlier identity's root restored here opens it, as a classical wrap made
+        // for a recovered identity. Else it cannot be opened here (as a classical wrap made for
+        // a key this device does not hold): the app asks for a fresh copy.
+        let Some((key, earlier_kem, earlier_mldsa)) =
+            self.open_xwing_seal_with_earlier_root(&seal_hex, &recipient_user_id, &circle_id, key_version)
+        else {
+            tracing::warn!(
+                "store_circle_key: a sealed copy of circle {} v{} does not open here (no root, or sealed for another identity)",
+                circle_id, key_version
+            );
+            return Err(MobileError::DecryptionFailed);
+        };
+        // Signed by: our own copy, a restored identity (any of their bound signing keys: a key
+        // that comes this way is history, a personal key retired and a circle's stored new
+        // only, never replacing one); another member's copy, their pinned key.
+        let signers: Vec<String> = if is_self_wrap {
+            self.previous_signing_keys.read().unwrap_or_else(|e| e.into_inner()).values().map(hex::encode).collect()
+        } else {
+            signer_hex.filter(|_| authenticated).into_iter().collect()
+        };
+        // Its ML-DSA half under the restored identity's own key for our own copy, else the
+        // sender's pinned one.
+        let mldsa_key = if is_self_wrap {
+            earlier_mldsa
+        } else {
+            self.pinned_mldsa_key(circle_id.clone(), sender_user_id.clone())
+                .and_then(|pinned| hex::decode(pinned).ok())
+                .and_then(|pinned| pingolin_crypto::pq_sig::MlDsaPublicKey::from_bytes(&pinned).ok())
+        };
+        let verified = signers.iter().any(|signer| {
+            Self::xwing_seal_signed_for(
+                &seal_hex, &seal_sig_hex, seal_mldsa_hex.as_deref(), mldsa_key.as_ref(), signer, &sender_user_id,
+                &recipient_user_id, &circle_id, key_version, &earlier_kem,
+            )
+        });
+        if !verified {
+            tracing::warn!(
+                "store_circle_key: REFUSING a sealed copy of circle {} v{} that a restored root opens: not signed as it must be",
+                circle_id, key_version
+            );
+            return Err(MobileError::SignatureInvalid);
+        }
+        tracing::info!("store_circle_key: circle {} v{} opened with a restored pre-reset root", circle_id, key_version);
+        // The restored identity, named by the X-Wing key the seal was made for.
+        let identity: [u8; 32] = *blake3::hash(earlier_kem.as_bytes()).as_bytes();
+        self.store_opened_circle_key(
+            circle_id,
+            key_version,
+            Zeroizing::new(key.to_vec()),
+            !is_self_wrap,
+            is_self_wrap,
+            Some(identity),
+            is_self_wrap,
+            may_replace_personal,
+            true,
+            true,
+        )
+    }
+
+    /// The rules every copy of a circle key meets once it is open, whatever it came as (a
+    /// classical wrap, or an X-Wing seal alone): the version and record rules, first contact,
+    /// the personal key's provenance, and persistence. `authenticated`: the copy's signature
+    /// verified under this account's own key or the sender's pinned key; `has_sig` and
+    /// `has_signer` are for the log only.
+    #[allow(clippy::too_many_arguments)]
+    fn store_opened_circle_key(
+        &self,
+        circle_id: String,
+        key_version: i32,
+        decrypted: Zeroizing<Vec<u8>>,
+        authenticated: bool,
+        authenticated_by_previous: bool,
+        opened_by_previous: Option<[u8; 32]>,
+        is_self_wrap: bool,
+        may_replace_personal: bool,
+        has_sig: bool,
+        has_signer: bool,
+    ) -> Result<(), MobileError> {
         // On a circle with refresh records, a copy of a version whose record
         // this device holds is taken only if its key verifies that record's
         // tag. A copy that does not is never used, to seal or to read; the app
@@ -12507,7 +15836,7 @@ impl CryptoManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .ok_or_else(|| MobileError::KeyNotFound("No own public key available".to_string()))?;
-        let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+        let ephemeral_secret = crate::os_rng::random_static_secret();
         let ephemeral_public = PublicKey::from(&ephemeral_secret);
         let shared_secret = ephemeral_secret.diffie_hellman(&own_public);
         drop(ephemeral_secret);
@@ -12728,7 +16057,7 @@ mod previous_identity_tests {
     /// Wrap a circle key to a recipient's public key, as a peer would.
     fn wrap_circle_key(circle_key: &[u8; 32], recipient: &PublicKey) -> (String, String) {
         use chacha20poly1305::aead::Aead;
-        let ephemeral = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let ephemeral = crate::os_rng::random_static_secret();
         let shared = ephemeral.diffie_hellman(recipient);
         let wrapping = blake3::derive_key("pingolin.circle_key_wrap", shared.as_bytes());
         let cipher = XChaCha20Poly1305::new_from_slice(&wrapping).unwrap();
@@ -12773,10 +16102,10 @@ mod previous_identity_tests {
 
     fn reset_account() -> ResetAccount {
         ResetAccount {
-            old_sharing: StaticSecret::random_from_rng(rand::rngs::OsRng),
-            old_signing: SigningKey::generate(&mut rand::rngs::OsRng),
-            new_sharing: StaticSecret::random_from_rng(rand::rngs::OsRng),
-            new_signing: SigningKey::generate(&mut rand::rngs::OsRng),
+            old_sharing: crate::os_rng::random_static_secret(),
+            old_signing: crate::os_rng::random_signing_key(),
+            new_sharing: crate::os_rng::random_static_secret(),
+            new_signing: crate::os_rng::random_signing_key(),
         }
     }
 
@@ -12944,8 +16273,8 @@ mod previous_identity_tests {
     #[test]
     fn a_restored_signature_counts_only_with_its_own_identity() {
         let a = reset_account();
-        let q_sharing = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let q_signing = SigningKey::generate(&mut rand::rngs::OsRng);
+        let q_sharing = crate::os_rng::random_static_secret();
+        let q_signing = crate::os_rng::random_signing_key();
         let dev = device_after(&a);
         assert_eq!(
             dev.import_previous_identities_v2(vec![
@@ -12967,7 +16296,7 @@ mod previous_identity_tests {
 
         // A restored identity R with NO signing key (v1): P's signature on a
         // wrap R opens counts for nothing, though P's signing key is held.
-        let r_sharing = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let r_sharing = crate::os_rng::random_static_secret();
         let solo = device_after(&a);
         assert_eq!(
             solo.import_previous_identities_v2(vec![
@@ -13009,6 +16338,350 @@ mod previous_identity_tests {
         // Control: our current signature may replace our own unconfirmed rotation.
         store_own(&dev, CIRCLE, 2, &labelled_wrap(USER, CIRCLE, 2, &k3, &new_pk, Some(&a.new_signing))).unwrap();
         assert_eq!(held(&dev, CIRCLE, 2).as_deref(), Some(&k3[..]));
+    }
+
+    /// Post-quantum: the published personal copy carries a seal of the same key to the
+    /// account's own X-Wing key, under the personal-copy context for the nil UUID, signed by the
+    /// account under the member wrap domain with `.xwing`. Another device of the account (same
+    /// identity and root) takes the copy with its seal; a seal holding another key is refused,
+    /// as on a circle; without the root the copy goes unsealed.
+    #[test]
+    fn the_published_personal_copy_is_sealed_to_the_accounts_own_key() {
+        use pingolin_crypto::pq_wrap::{
+            open_circle_key, seal_circle_key, xwing_wrap_signature_digest, DOMAIN_CIRCLE_MEMBER_WRAP_XWING,
+            PERSONAL_KEY_COPY_XWING_CONTEXT,
+        };
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let root = base64::Engine::encode(&b64, [6u8; 32]);
+        let a = reset_account();
+        let dev = device_after(&a);
+        let creation = dev.prepare_circle_creation().unwrap();
+        dev.finalize_circle_creation(creation.temp_circle_id, PERSONAL_KEY_ID.into()).unwrap();
+        let personal = dev.personal_key_in_use().unwrap().to_vec();
+
+        let plain = dev.publishable_personal_key(PERSONAL_KEY_ID.into(), USER.into()).unwrap();
+        assert!(plain.pq_wrap_hex.is_none() && plain.pq_wrap_signature_hex.is_none(), "no root, no seal");
+
+        dev.import_pq_root(root.clone()).unwrap();
+        let copy = dev.publishable_personal_key(PERSONAL_KEY_ID.into(), USER.into()).unwrap();
+        let seal = hex::decode(copy.pq_wrap_hex.as_ref().expect("a seal")).unwrap();
+        assert_eq!(seal.len(), 1193);
+        let secret = pingolin_crypto::pq::derive_account_xwing_secret(&[6u8; 32]);
+        let kem = secret.public_key();
+        let (nil, me) = ([0u8; 16], uuid_to_16_bytes(USER).unwrap());
+        let opened = open_circle_key(&secret, &seal, PERSONAL_KEY_COPY_XWING_CONTEXT, &nil, 1, &me).unwrap();
+        assert_eq!(&opened[..], personal.as_slice());
+        let digest = xwing_wrap_signature_digest(DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &me, &me, Some(&nil), None, 1, &seal, &kem);
+        let signature: [u8; 64] = hex::decode(copy.pq_wrap_signature_hex.as_ref().unwrap()).unwrap().try_into().unwrap();
+        assert!(a.new_signing.verifying_key().verify_strict(&digest, &Signature::from_bytes(&signature)).is_ok());
+
+        let encrypted = format!("{}{}", copy.encrypted_key.nonce, copy.encrypted_key.ciphertext);
+        let take = |cm: &CryptoManager, seal: (String, String)| {
+            cm.store_circle_key_with_seal(
+                PERSONAL_KEY_ID.into(), encrypted.clone(), copy.ephemeral_public_key.clone(), copy.key_version,
+                USER.into(), USER.into(), Some(copy.wrap_signature.clone()), None, Some(seal.0), Some(seal.1),
+                None,
+            )
+        };
+        let other = device_after(&a);
+        other.import_pq_root(root.clone()).unwrap();
+        take(&other, (copy.pq_wrap_hex.clone().unwrap(), copy.pq_wrap_signature_hex.clone().unwrap()))
+            .expect("the copy with its seal: the same key");
+        assert_eq!(other.personal_key_in_use().unwrap().to_vec(), personal);
+
+        let wrong = seal_circle_key(&kem, &[0x42u8; 32], PERSONAL_KEY_COPY_XWING_CONTEXT, &nil, 1, &me).unwrap();
+        let digest = xwing_wrap_signature_digest(DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &me, &me, Some(&nil), None, 1, &wrong, &kem);
+        let wrong_signature = a.new_signing.sign(&digest).to_bytes();
+        let third = device_after(&a);
+        third.import_pq_root(root).unwrap();
+        assert!(matches!(
+            take(&third, (hex::encode(&wrong), hex::encode(wrong_signature))),
+            Err(MobileError::SignatureInvalid)
+        ), "a seal of another key beside the copy is a tampered row");
+        assert!(third.personal_key_in_use().is_none());
+    }
+
+    /// Seals alone after an email reset: a seal made for an earlier identity opens with
+    /// that identity's root restored here, as a classical wrap opens with a recovered identity.
+    /// Our own personal copy comes in retired (the app mints a new key over it); a member's
+    /// copy under their pinned key is taken; without the restored root it cannot be opened,
+    /// and one signed by anyone else is refused.
+    #[test]
+    fn a_seal_made_before_a_reset_opens_with_the_restored_root() {
+        use crypto_secretbox::aead::{Aead, KeyInit};
+        use pingolin_crypto::pq_wrap::{
+            seal_circle_key, xwing_wrap_signature_digest, CIRCLE_KEY_WRAP_XWING_CONTEXT, DOMAIN_CIRCLE_MEMBER_WRAP_XWING,
+            PERSONAL_KEY_COPY_XWING_CONTEXT,
+        };
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (old_root, new_root) = ([4u8; 32], [5u8; 32]);
+        let a = reset_account();
+        let old_kem = pingolin_crypto::pq::derive_account_xwing_secret(&old_root).public_key();
+        let me = uuid_to_16_bytes(USER).unwrap();
+        // `key` sealed to the old identity's X-Wing key for (slot, v1), from `sender`, signed by `signer`.
+        let sealed = |slot: &str, sender: &str, key: &[u8; 32], signer: &SigningKey| -> (String, String) {
+            let context = if slot == PERSONAL_KEY_ID { PERSONAL_KEY_COPY_XWING_CONTEXT } else { CIRCLE_KEY_WRAP_XWING_CONTEXT };
+            let circle = uuid_to_16_bytes(slot).unwrap();
+            let from = uuid_to_16_bytes(sender).unwrap();
+            let seal = seal_circle_key(&old_kem, key, context, &circle, 1, &me).unwrap();
+            let digest =
+                xwing_wrap_signature_digest(DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &from, &me, Some(&circle), None, 1, &seal, &old_kem);
+            (hex::encode(&seal), hex::encode(signer.sign(&digest).to_bytes()))
+        };
+        // The old root, as the account portal hands it over at a restore.
+        let restored_root = || {
+            let wrap = blake3::derive_key(PREVIOUS_IDENTITY_WRAP_CONTEXT, &new_root);
+            let nonce = [3u8; 24];
+            let ciphertext = XSalsa20Poly1305::new_from_slice(&wrap)
+                .unwrap()
+                .encrypt(SalsaNonce::from_slice(&nonce), old_root.as_slice())
+                .unwrap();
+            SealedPreviousIdentity {
+                nonce: base64::Engine::encode(&b64, nonce),
+                ciphertext: base64::Engine::encode(&b64, ciphertext),
+            }
+        };
+        let device = |with_earlier_root: bool| {
+            let dev = device_after(&a);
+            dev.import_pq_root(base64::Engine::encode(&b64, new_root)).unwrap();
+            restore(&dev, &a, true);
+            if with_earlier_root {
+                assert_eq!(dev.import_previous_identity_roots(vec![restored_root()]).unwrap(), 1);
+            }
+            dev
+        };
+        let take = |dev: &CryptoManager, slot: &str, sender: &str, copy: &(String, String)| {
+            dev.store_circle_key_with_seal(
+                slot.into(), String::new(), String::new(), 1, sender.into(), USER.into(), None, None,
+                Some(copy.0.clone()), Some(copy.1.clone()),
+                None,
+            )
+        };
+
+        // Our own personal copy, sealed before the reset: kept retired, and superseded.
+        let own = sealed(PERSONAL_KEY_ID, USER, &[8u8; 32], &a.old_signing);
+        let dev = device(true);
+        take(dev.as_ref(), PERSONAL_KEY_ID, USER, &own).unwrap();
+        assert!(dev.has_circle_key(PERSONAL_KEY_ID.into()), "kept, to read old rows");
+        assert!(!dev.has_circle_key_in_use(PERSONAL_KEY_ID.into()), "never the key in use");
+        assert!(dev.personal_copy_superseded_by_reset_from_seal(own.0.clone(), USER.into(), 1));
+
+        // Signed by anyone else: refused.
+        let forged = sealed(PERSONAL_KEY_ID, USER, &[9u8; 32], &crate::os_rng::random_signing_key());
+        let dev = device(true);
+        assert!(matches!(take(dev.as_ref(), PERSONAL_KEY_ID, USER, &forged), Err(MobileError::SignatureInvalid)));
+        assert!(!dev.has_circle_key(PERSONAL_KEY_ID.into()));
+
+        // Without the restored root it does not open, as a wrap made for a key not held here.
+        let dev = device(false);
+        assert!(matches!(take(dev.as_ref(), PERSONAL_KEY_ID, USER, &own), Err(MobileError::DecryptionFailed)));
+        assert!(!dev.personal_copy_superseded_by_reset_from_seal(own.0.clone(), USER.into(), 1));
+
+        // A member's copy of a circle, under their pinned key: taken.
+        let member = crate::os_rng::random_signing_key();
+        let member_sharing = hex::encode(PublicKey::from(&crate::os_rng::random_static_secret()).as_bytes());
+        let dev = device(true);
+        let pin = |circle: &str| {
+            let pinned = dev
+                .pin_member_keys(circle.into(), MEMBER.into(), member_sharing.clone(), hex::encode(member.verifying_key().to_bytes()))
+                .unwrap();
+            assert!(matches!(pinned.state, PinState::NewPinning | PinState::Matched), "{pinned:?}");
+        };
+        pin(CIRCLE);
+        take(dev.as_ref(), CIRCLE, MEMBER, &sealed(CIRCLE, MEMBER, &[7u8; 32], &member)).unwrap();
+        assert!(dev.has_circle_key(CIRCLE.into()));
+        // One the current root opens but nobody pinned signed: refused, not "cannot open".
+        let current_kem = pingolin_crypto::pq::derive_account_xwing_secret(&new_root).public_key();
+        let circle = uuid_to_16_bytes(OTHER_CIRCLE).unwrap();
+        let seal = seal_circle_key(&current_kem, &[6u8; 32], CIRCLE_KEY_WRAP_XWING_CONTEXT, &circle, 1, &me).unwrap();
+        pin(OTHER_CIRCLE);
+        let spoilt = (hex::encode(&seal), hex::encode([1u8; 64]));
+        let refused = take(dev.as_ref(), OTHER_CIRCLE, MEMBER, &spoilt);
+        assert!(matches!(refused, Err(MobileError::SignatureInvalid)), "{refused:?}");
+    }
+
+    /// The personal copy's seal signature's ML-DSA half must verify under this account's
+    /// own ML-DSA key, from its root: a half that does not counts as no valid signature.
+    #[test]
+    fn a_personal_seals_mldsa_half_verifies_under_the_accounts_own_key() {
+        use pingolin_crypto::pq_wrap::{xwing_wrap_signature_digest, DOMAIN_CIRCLE_MEMBER_WRAP_XWING};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let root = [6u8; 32];
+        let a = reset_account();
+        let dev = device_after(&a);
+        dev.import_pq_root(base64::Engine::encode(&b64, root)).unwrap();
+        let creation = dev.prepare_circle_creation().unwrap();
+        dev.finalize_circle_creation(creation.temp_circle_id, PERSONAL_KEY_ID.into()).unwrap();
+        let copy = dev.publishable_personal_key(PERSONAL_KEY_ID.into(), USER.into()).unwrap();
+        let (seal, sig) = (copy.pq_wrap_hex.clone().unwrap(), copy.pq_wrap_signature_hex.clone().unwrap());
+        let recorded = copy.user_pseudonym.clone();
+        // The publishable copy comes with its own half, which the holder's check takes.
+        let written = copy.pq_wrap_signature_mldsa_hex.clone().expect("the copy's ML-DSA half");
+        assert_eq!(
+            dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(sig.clone()), 1, Some(written)),
+            PublishedCopyStatus::Opens
+        );
+        let me = uuid_to_16_bytes(USER).unwrap();
+        let slot = uuid_to_16_bytes(PERSONAL_KEY_ID).unwrap();
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let digest = xwing_wrap_signature_digest(
+            DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &me, &me, Some(&slot), None, 1, &hex::decode(&seal).unwrap(), &kem,
+        );
+        let half = |root: [u8; 32]| hex::encode(pingolin_crypto::pq_sig::derive_account_mldsa_secret(&root).sign(&digest).unwrap());
+
+        assert_eq!(
+            dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(sig.clone()), 1, Some(half(root))),
+            PublishedCopyStatus::Opens
+        );
+        assert_eq!(
+            dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(sig.clone()), 1, Some(half([1u8; 32]))),
+            PublishedCopyStatus::Unsigned,
+            "a half by another ML-DSA key: republished"
+        );
+
+        let other = device_after(&a);
+        other.import_pq_root(base64::Engine::encode(&b64, root)).unwrap();
+        assert_eq!(
+            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), Some(half([1u8; 32]))),
+            PersonalKeyVerdict::SignatureInvalid
+        );
+        assert_eq!(
+            other.adopt_personal_key_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), Some(half(root))).unwrap(),
+            PersonalKeyVerdict::Adopt
+        );
+    }
+
+    /// Seals alone: a published personal copy that is only a seal is checked, adopted and
+    /// read back through the seal versions, which give the classical versions' verdicts.
+    #[test]
+    fn a_personal_copy_that_is_a_seal_alone_is_adopted_and_checked_like_a_wrap() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let root = base64::Engine::encode(&b64, [6u8; 32]);
+        let a = reset_account();
+        let dev = device_after(&a);
+        dev.import_pq_root(root.clone()).unwrap();
+        let creation = dev.prepare_circle_creation().unwrap();
+        dev.finalize_circle_creation(creation.temp_circle_id, PERSONAL_KEY_ID.into()).unwrap();
+        let personal = dev.personal_key_in_use().unwrap().to_vec();
+        let copy = dev.publishable_personal_key(PERSONAL_KEY_ID.into(), USER.into()).unwrap();
+        let (seal, sig) = (copy.pq_wrap_hex.clone().unwrap(), copy.pq_wrap_signature_hex.clone().unwrap());
+        let recorded = copy.user_pseudonym.clone();
+
+        assert_eq!(
+            dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(sig.clone()), 1, None),
+            PublishedCopyStatus::Opens
+        );
+        let mut spoilt = hex::decode(&sig).unwrap();
+        spoilt[0] ^= 1;
+        assert_eq!(
+            dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(hex::encode(&spoilt)), 1, None),
+            PublishedCopyStatus::Unsigned
+        );
+
+        // Another device of the account, holding no personal key: adopts the sealed copy.
+        let other = device_after(&a);
+        other.import_pq_root(root.clone()).unwrap();
+        assert_eq!(
+            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), hex::encode(&spoilt), 1, recorded.clone(), None),
+            PersonalKeyVerdict::SignatureInvalid
+        );
+        assert_eq!(
+            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), None),
+            PersonalKeyVerdict::Adopt
+        );
+        assert_eq!(
+            other.adopt_personal_key_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), None).unwrap(),
+            PersonalKeyVerdict::Adopt
+        );
+        assert_eq!(other.personal_key_in_use().unwrap().to_vec(), personal);
+        assert_eq!(
+            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), None),
+            PersonalKeyVerdict::OwnCopyMatches
+        );
+
+        // Without the root the seal does not open; a device with no key has nothing to compare.
+        let rootless = device_after(&a);
+        assert_eq!(
+            rootless.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded, None),
+            PersonalKeyVerdict::SignatureInvalid
+        );
+        assert_eq!(
+            rootless.check_published_personal_copy_from_seal(USER.into(), seal, Some(sig), 1, None),
+            PublishedCopyStatus::NoKeyHere
+        );
+    }
+
+    /// Retiring the classical copies: a personal copy with a seal of its own key keeps
+    /// the seal and sends nothing; a signed wrap alone is sealed here, and that seal opens to the
+    /// same key and is the account's own; anything else keeps its wrap.
+    #[test]
+    fn a_personal_copy_loses_its_wrap_only_beside_a_seal_of_its_own_key() {
+        use crate::types::PersonalCopySealAlonePlan as P;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let root = base64::Engine::encode(&b64, [6u8; 32]);
+        let a = reset_account();
+        let dev = device_after(&a);
+        let creation = dev.prepare_circle_creation().unwrap();
+        dev.finalize_circle_creation(creation.temp_circle_id, PERSONAL_KEY_ID.into()).unwrap();
+        // Published before the root was here: a wrap alone.
+        let bare = dev.publishable_personal_key(PERSONAL_KEY_ID.into(), USER.into()).unwrap();
+        dev.import_pq_root(root.clone()).unwrap();
+        let sealed = dev.publishable_personal_key(PERSONAL_KEY_ID.into(), USER.into()).unwrap();
+        let wrap = |c: &PublishablePersonalKey| format!("{}{}", c.encrypted_key.nonce, c.encrypted_key.ciphertext);
+        let seal_of = |c: &PublishablePersonalKey| (c.pq_wrap_hex.clone().unwrap(), c.pq_wrap_signature_hex.clone().unwrap());
+        let plan = |on: &CryptoManager, c: &PublishablePersonalKey, signature: Option<String>, seal: Option<(String, String)>| {
+            on.personal_copy_seal_alone_plan(
+                USER.into(),
+                wrap(c),
+                c.ephemeral_public_key.clone(),
+                c.key_version,
+                signature,
+                seal.as_ref().map(|s| s.0.clone()),
+                seal.map(|s| s.1),
+                None,
+            )
+        };
+
+        assert_eq!(plan(&dev, &sealed, Some(sealed.wrap_signature.clone()), Some(seal_of(&sealed))), P::Drop);
+
+        let P::Seal { pq_wrap_hex, pq_wrap_signature_hex, .. } = plan(&dev, &bare, Some(bare.wrap_signature.clone()), None) else {
+            panic!("a signed wrap alone is sealed here");
+        };
+        assert_eq!(hex::decode(&pq_wrap_hex).unwrap().len(), 1193);
+        assert_eq!(
+            dev.check_published_personal_copy_from_seal(USER.into(), pq_wrap_hex, Some(pq_wrap_signature_hex), 1, None),
+            PublishedCopyStatus::Opens,
+            "the new seal opens to the key in use and carries the account's own signature"
+        );
+
+        // Keep: unsigned, not our signature, half a seal.
+        assert_eq!(plan(&dev, &bare, None, None), P::Keep);
+        let mut spoilt = hex::decode(&bare.wrap_signature).unwrap();
+        spoilt[1] ^= 1;
+        assert_eq!(plan(&dev, &bare, Some(hex::encode(&spoilt)), None), P::Keep);
+        let (half_seal, _) = seal_of(&sealed);
+        assert_eq!(
+            dev.personal_copy_seal_alone_plan(
+                USER.into(), wrap(&sealed), sealed.ephemeral_public_key.clone(), 1, Some(sealed.wrap_signature.clone()),
+                Some(half_seal), None, None,
+            ),
+            P::Keep
+        );
+
+        // Keep: a seal of another personal key of the same account.
+        let other = device_after(&a);
+        other.import_pq_root(root.clone()).unwrap();
+        let creation = other.prepare_circle_creation().unwrap();
+        other.finalize_circle_creation(creation.temp_circle_id, PERSONAL_KEY_ID.into()).unwrap();
+        let theirs = other.publishable_personal_key(PERSONAL_KEY_ID.into(), USER.into()).unwrap();
+        assert_eq!(plan(&dev, &sealed, Some(sealed.wrap_signature.clone()), Some(seal_of(&theirs))), P::Keep);
+
+        // Keep: no root to seal with, and an identity the wrap is not for.
+        let rootless = device_after(&a);
+        assert_eq!(plan(&rootless, &bare, Some(bare.wrap_signature.clone()), None), P::Keep);
+        let stranger = device_after(&reset_account());
+        stranger.import_pq_root(root).unwrap();
+        assert_eq!(plan(&stranger, &bare, Some(bare.wrap_signature.clone()), None), P::Keep);
     }
 
     /// The personal key signed before a reset comes in retired only: never in
@@ -13174,7 +16847,7 @@ mod previous_identity_tests {
         assert!(after_restart.circle_key_taken_on_trust(CIRCLE.into(), 1), "the mark is persisted");
         assert!(matches!(sign(&after_restart), Err(MobileError::InvalidInput(_))));
 
-        let member_sharing = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let member_sharing = crate::os_rng::random_static_secret();
         let deliver = |cm: &CryptoManager| {
             cm.wrap_circle_key_for_member_full(
                 CIRCLE.into(),
@@ -13200,7 +16873,7 @@ mod previous_identity_tests {
         // Only this account's own signed copy clears it.
         let fresh = device_after(&a);
         let other_key = [0x2au8; 32];
-        let member_signing = SigningKey::generate(&mut rand::rngs::OsRng);
+        let member_signing = crate::os_rng::random_signing_key();
         let (encrypted, eph) = wrap_circle_key(&other_key, &new_pk);
         let bytes = hex::decode(&encrypted).unwrap();
         let input = compute_sig_input(&SignWrapParams {
@@ -13279,8 +16952,8 @@ mod previous_identity_tests {
         assert!(dev.active_key_came_via_previous_identity(CIRCLE.into()));
 
         // A pinned member's wrap to the old identity.
-        let member_signing = SigningKey::generate(&mut rand::rngs::OsRng);
-        let member_sharing = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let member_signing = crate::os_rng::random_signing_key();
+        let member_sharing = crate::os_rng::random_static_secret();
         dev.pin_member_keys(
             OTHER_CIRCLE.into(),
             MEMBER.into(),
@@ -13348,10 +17021,10 @@ mod previous_identity_tests {
         );
         assert_eq!(import(vec![other_label]), (0, vec![]), "another label");
 
-        let stranger = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let stranger = crate::os_rng::random_static_secret();
         let shared_key = seal_v2(&stranger, &old_signing_pub, &a.new_sharing);
         assert_eq!(import(vec![v2(&old_signing_pub), shared_key]), (2, vec![]), "one signing key, two identities");
-        let other_signing = SigningKey::generate(&mut rand::rngs::OsRng).verifying_key().to_bytes();
+        let other_signing = crate::os_rng::random_signing_key().verifying_key().to_bytes();
         assert_eq!(import(vec![v2(&old_signing_pub), v2(&other_signing)]), (1, vec![]), "two signing keys, one identity");
 
         let expected = vec![hex::encode(old_signing_pub)];
@@ -13397,14 +17070,14 @@ mod previous_identity_tests {
         };
         let before = signer(&a.old_sharing, &a.old_signing).sign_membership_statement(statement.clone()).unwrap();
         let after = signer(&a.new_sharing, &a.new_signing).sign_membership_statement(statement.clone()).unwrap();
-        let stranger = SigningKey::generate(&mut rand::rngs::OsRng);
-        let theirs = signer(&StaticSecret::random_from_rng(rand::rngs::OsRng), &stranger).sign_membership_statement(statement).unwrap();
+        let stranger = crate::os_rng::random_signing_key();
+        let theirs = signer(&crate::os_rng::random_static_secret(), &stranger).sign_membership_statement(statement).unwrap();
 
         let dev = device_after(&a);
         store_own(&dev, CIRCLE, 1, &labelled_wrap(USER, CIRCLE, 1, &[1u8; 32], &PublicKey::from(&a.new_sharing), Some(&a.new_signing)))
             .unwrap();
         let which = |s: &crate::membership::SignedMembershipStatement| {
-            dev.verify_own_membership_statement(s.statement_hex.clone(), s.signature_hex.clone()).unwrap()
+            dev.verify_own_membership_statement(s.statement_hex.clone(), s.signature_hex.clone(), None).unwrap()
         };
         let facts = || InvitationRenewalFacts {
             original_signer_is_owner_or_admin_now: true,
@@ -13416,6 +17089,7 @@ mod previous_identity_tests {
             dev.renew_invitation(
                 CIRCLE.into(), USER.into(), before.statement_hex.clone(), before.signature_hex.clone(),
                 hexseq(0x41), hexseq(0x61), facts(),
+                None,
             )
         };
         assert_eq!(which(&after), OwnStatementSigner::CurrentKey);
@@ -13436,10 +17110,10 @@ mod previous_identity_tests {
     /// the current key, a stranger's key and malformed input do not.
     #[test]
     fn holds_previous_identity_names_only_identities_this_device_opened() {
-        let old = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let older = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let new = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let stranger = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let old = crate::os_rng::random_static_secret();
+        let older = crate::os_rng::random_static_secret();
+        let new = crate::os_rng::random_static_secret();
+        let stranger = crate::os_rng::random_static_secret();
         let hex_of = |k: &StaticSecret| hex::encode(PublicKey::from(k).as_bytes());
         let cm = manager_with(&new);
         assert!(!cm.holds_previous_identity(hex_of(&old)), "nothing recovered yet");
@@ -13467,8 +17141,8 @@ mod previous_identity_tests {
     /// account's other devices cannot open: CannotOpen.
     #[test]
     fn a_copy_only_a_recovered_identity_opens_is_cannot_open_for_the_holder() {
-        let old = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let new = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let old = crate::os_rng::random_static_secret();
+        let new = crate::os_rng::random_static_secret();
         let cm = manager_with(&new);
         cm.generate_signing_keypair();
         assert_eq!(cm.import_previous_identities(vec![seal_for_apps(&old, &new)]).unwrap(), 1);
@@ -13490,8 +17164,8 @@ mod previous_identity_tests {
 
     #[test]
     fn opens_a_circle_key_wrapped_to_the_pre_reset_identity() {
-        let old = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let new = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let old = crate::os_rng::random_static_secret();
+        let new = crate::os_rng::random_static_secret();
         let circle_key = [42u8; 32];
         let (blob, ephemeral) = wrap_circle_key(&circle_key, &PublicKey::from(&old));
 
@@ -13519,9 +17193,9 @@ mod previous_identity_tests {
         // After a second reset the seal is under a key we no longer hold.
         // It opens nothing, so it must be skipped rather than failing the
         // import and taking the readable identities down with it.
-        let new = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let stranger = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let old = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let new = crate::os_rng::random_static_secret();
+        let stranger = crate::os_rng::random_static_secret();
+        let old = crate::os_rng::random_static_secret();
 
         let cm = manager_with(&new);
         let imported = cm
@@ -13538,8 +17212,8 @@ mod previous_identity_tests {
         // note derives its vault key with the same construction over the same
         // input. If a differently-labelled key opened this, one derived key
         // would stand in for another.
-        let current = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let recovered = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let current = crate::os_rng::random_static_secret();
+        let recovered = crate::os_rng::random_static_secret();
         let sealed = seal_for_apps(&recovered, &current);
 
         let vault_labelled =
@@ -13552,8 +17226,8 @@ mod previous_identity_tests {
 
     #[test]
     fn logging_out_drops_them() {
-        let old = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let new = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let old = crate::os_rng::random_static_secret();
+        let new = crate::os_rng::random_static_secret();
         let cm = manager_with(&new);
         cm.import_previous_identities(vec![seal_for_apps(&old, &new)]).unwrap();
         assert_eq!(cm.previous_identity_count(), 1);
@@ -13573,8 +17247,8 @@ mod previous_vault_key_tests {
     #[test]
     fn a_recovered_identity_yields_its_own_era_vault_key() {
         use base64::Engine as _;
-        let old = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let new = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let old = crate::os_rng::random_static_secret();
+        let new = crate::os_rng::random_static_secret();
 
         let cm = CryptoManager::new();
         cm.import_private_key(
@@ -13605,6 +17279,125 @@ mod previous_vault_key_tests {
     #[test]
     fn no_recovered_identity_means_no_vault_keys() {
         let cm = CryptoManager::new();
+        assert!(cm.previous_vault_keys().is_empty());
+    }
+}
+
+/// An earlier identity's root, sealed by the account portal
+/// at a restore under a key from the current root, and the
+/// vault key v2 it gives.
+#[cfg(test)]
+mod previous_identity_root_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    const STD: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+    /// Sealed as the portal seals it (`sealEarlierRootForApps`).
+    fn seal(earlier: &[u8; 32], current: &[u8; 32], nonce: [u8; 24]) -> SealedPreviousIdentity {
+        use crypto_secretbox::aead::{Aead, KeyInit};
+        let wrap = blake3::derive_key(PREVIOUS_IDENTITY_WRAP_CONTEXT, current);
+        let ciphertext = XSalsa20Poly1305::new_from_slice(&wrap)
+            .unwrap()
+            .encrypt(SalsaNonce::from_slice(&nonce), earlier.as_slice())
+            .unwrap();
+        SealedPreviousIdentity { nonce: STD.encode(nonce), ciphertext: STD.encode(ciphertext) }
+    }
+
+    fn with_root(root: &[u8; 32]) -> Arc<CryptoManager> {
+        let cm = CryptoManager::new();
+        cm.import_pq_root(STD.encode(root)).unwrap();
+        cm
+    }
+
+    /// The plan's vector, which the account portal's and Note web's tests pin
+    /// too: this side's BLAKE3 and secretbox agree with theirs byte for byte.
+    #[test]
+    fn the_plans_vector() {
+        let current = [0x11u8; 32];
+        let earlier = [0x22u8; 32];
+        assert_eq!(
+            hex::encode(blake3::derive_key(PREVIOUS_IDENTITY_WRAP_CONTEXT, &current)),
+            "6a0214c3ab09433efa8c1c2de914dcacea635cf44028736c92ca41f527bcb6e6"
+        );
+        let sealed = seal(&earlier, &current, [0x33u8; 24]);
+        assert_eq!(
+            hex::encode(STD.decode(&sealed.ciphertext).unwrap()),
+            "bf3ca2c92780ad960da6e5a51f9ea8e5420848797d1a0756059621d38cf9b18a367821f6eb20f8c9937f1ea4cc496596"
+        );
+        let cm = with_root(&current);
+        assert_eq!(cm.import_previous_identity_roots(vec![sealed]).unwrap(), 1);
+        assert_eq!(
+            cm.previous_vault_keys(),
+            vec![STD.encode(hex::decode("37f66262b944eaa0e770996c2f3f1196ceec700fb8723cd9b1e80c3c517f51d2").unwrap())]
+        );
+    }
+
+    /// Only the current root's wrap opens it; a blob sealed under another root
+    /// (a reset since) is skipped, and the same root twice counts once.
+    #[test]
+    fn only_the_current_roots_blobs_open() {
+        let current = [1u8; 32];
+        let earlier = [2u8; 32];
+        let cm = with_root(&current);
+        let opened = cm
+            .import_previous_identity_roots(vec![
+                seal(&earlier, &current, [5u8; 24]),
+                seal(&[3u8; 32], &[4u8; 32], [6u8; 24]),
+                seal(&earlier, &current, [7u8; 24]),
+            ])
+            .unwrap();
+        assert_eq!(opened, 1);
+        let v2 = STD.encode(blake3::derive_key(NOTE_VAULT_V2_CONTEXT, &earlier));
+        assert_eq!(cm.previous_vault_keys(), vec![v2]);
+    }
+
+    #[test]
+    fn without_a_root_nothing_opens() {
+        let cm = CryptoManager::new();
+        let sealed = seal(&[2u8; 32], &[1u8; 32], [5u8; 24]);
+        assert!(matches!(
+            cm.import_previous_identity_roots(vec![sealed]),
+            Err(MobileError::KeyNotFound(_))
+        ));
+        assert!(cm.previous_vault_keys().is_empty());
+    }
+
+    /// v1 from the recovered private key and v2 from the recovered root, side
+    /// by side; each import replaces only its own kind; a sign-out drops both.
+    #[test]
+    fn both_kinds_side_by_side_and_gone_at_a_sign_out() {
+        use crypto_secretbox::aead::{Aead, KeyInit};
+        let current_root = [8u8; 32];
+        let earlier_root = [9u8; 32];
+        let old = crate::os_rng::random_static_secret();
+        let new = crate::os_rng::random_static_secret();
+        let cm = with_root(&current_root);
+        cm.import_private_key(STD.encode(new.to_bytes())).unwrap();
+        cm.import_pq_root(STD.encode(current_root)).unwrap();
+        let wrap = blake2b_keyed_32(new.to_bytes().as_ref(), b"pingolin.previous-identity");
+        let nonce = [9u8; 24];
+        let sealed_key = SealedPreviousIdentity {
+            nonce: STD.encode(nonce),
+            ciphertext: STD.encode(
+                XSalsa20Poly1305::new_from_slice(&wrap)
+                    .unwrap()
+                    .encrypt(SalsaNonce::from_slice(&nonce), old.to_bytes().as_ref())
+                    .unwrap(),
+            ),
+        };
+        assert_eq!(cm.import_previous_identities(vec![sealed_key]).unwrap(), 1);
+        assert_eq!(
+            cm.import_previous_identity_roots(vec![seal(&earlier_root, &current_root, [4u8; 24])]).unwrap(),
+            1
+        );
+        let v1 = STD.encode(blake2b_keyed_32(old.to_bytes().as_ref(), b"pingolin-note-vault"));
+        let v2 = STD.encode(blake3::derive_key(NOTE_VAULT_V2_CONTEXT, &earlier_root));
+        assert_eq!(cm.previous_vault_keys(), vec![v1.clone(), v2]);
+        // An empty roots answer replaces the roots only.
+        assert_eq!(cm.import_previous_identity_roots(vec![]).unwrap(), 0);
+        assert_eq!(cm.previous_vault_keys(), vec![v1]);
+        cm.clear_all_keys();
         assert!(cm.previous_vault_keys().is_empty());
     }
 }
@@ -13812,6 +17605,8 @@ mod canonical_ids {
             first_pinned_at: first,
             last_verified_at: first,
             user_approved_change_at: None,
+            mldsa_pubkey_hex: None,
+            kem_pubkey_hex: None,
         };
         let stored = |second_sharing: &str| {
             let mut pins: HashMap<String, PinRecord> = HashMap::new();
@@ -13825,6 +17620,7 @@ mod canonical_ids {
                 circle_keys_json: "{}".into(),
                 pinned_keys_json: Some(serde_json::to_string(&pins).unwrap()),
                 signing_private_key_b64: None,
+                pq_root_b64: None,
             });
             let cm = CryptoManager::new();
             cm.register_secure_storage(Box::new(store));
@@ -13958,7 +17754,7 @@ mod canonical_ids {
         let statement = cm
             .sign_invitation_to_account(CIRCLE.into(), me.into(), USER.into(), SHARING.into(), SIGNING.into())
             .unwrap();
-        assert!(!matches!(cm.verify_membership_statement(statement.statement_hex, statement.signature_hex, zeros), Ok(true)));
+        assert!(!matches!(cm.verify_membership_statement(statement.statement_hex, statement.signature_hex, zeros, None), Ok(true)));
     }
 
     /// Every spelling of a personal key slot: the nil UUID in each form the
@@ -14118,7 +17914,7 @@ mod canonical_ids {
         let renew = |cm: &CryptoManager, circle: &str| {
             let (bytes, _) = encode_statement(&invitation(circle)).unwrap();
             let signature = cm.sign_with_identity_key(&statement_digest(&bytes)).unwrap();
-            cm.renew_invitation(circle.into(), me.into(), hex::encode(&bytes), hex::encode(signature), OTHER.into(), OTHER.into(), facts())
+            cm.renew_invitation(circle.into(), me.into(), hex::encode(&bytes), hex::encode(signature), OTHER.into(), OTHER.into(), facts(), None)
         };
         for slot in personal_slot_spellings() {
             let cm = device_of(0x21, 0x22, [9u8; 32]);
@@ -14149,7 +17945,7 @@ mod canonical_ids {
         let store = MemStore::default();
         let device = device_of(0x21, 0x22, [9u8; 32]);
         device.register_secure_storage(Box::new(store.clone()));
-        let pin = || PinRecord { sharing_pubkey_hex: SHARING.into(), signing_pubkey_hex: SIGNING.into(), first_pinned_at: 1, last_verified_at: 1, user_approved_change_at: None };
+        let pin = || PinRecord { sharing_pubkey_hex: SHARING.into(), signing_pubkey_hex: SIGNING.into(), first_pinned_at: 1, last_verified_at: 1, user_approved_change_at: None, mldsa_pubkey_hex: None, kem_pubkey_hex: None };
         let urn = uuid::Uuid::nil().urn().to_string();
         for slot in [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT] {
             hold(&device, slot, 0, [0x50; 32]);
@@ -14233,7 +18029,7 @@ mod canonical_ids {
         // a personal slot), and its signature on this wrap as a member's there.
         let pin_puppet = |cm: &CryptoManager, circle: &str| {
             let signing = puppet_device.signing_public_key_hex().unwrap();
-            let pin = PinRecord { sharing_pubkey_hex: SHARING.into(), signing_pubkey_hex: signing, first_pinned_at: 1, last_verified_at: 1, user_approved_change_at: None };
+            let pin = PinRecord { sharing_pubkey_hex: SHARING.into(), signing_pubkey_hex: signing, first_pinned_at: 1, last_verified_at: 1, user_approved_change_at: None, mldsa_pubkey_hex: None, kem_pubkey_hex: None };
             cm.pinned_keys.write().unwrap().insert(format!("{circle}:{puppet}"), pin);
         };
         let signed_for = |circle: &str| {
@@ -14335,7 +18131,7 @@ mod canonical_ids {
         let mut stored: HashMap<String, PinRecord> = HashMap::new();
         stored.insert(
             format!("legacy-slot:{}", uuid::Uuid::parse_str(USER).unwrap().braced()),
-            PinRecord { sharing_pubkey_hex: SHARING.into(), signing_pubkey_hex: SIGNING.into(), first_pinned_at: 5, last_verified_at: 5, user_approved_change_at: None },
+            PinRecord { sharing_pubkey_hex: SHARING.into(), signing_pubkey_hex: SIGNING.into(), first_pinned_at: 5, last_verified_at: 5, user_approved_change_at: None, mldsa_pubkey_hex: None, kem_pubkey_hex: None },
         );
         let store = MemStore::default();
         *store.0.lock().unwrap() = Some(StoredKeyData {
@@ -14343,6 +18139,7 @@ mod canonical_ids {
             circle_keys_json: "{}".into(),
             pinned_keys_json: Some(serde_json::to_string(&stored).unwrap()),
             signing_private_key_b64: None,
+            pq_root_b64: None,
         });
         let cm = CryptoManager::new();
         cm.register_secure_storage(Box::new(store));
@@ -14362,11 +18159,13 @@ mod canonical_ids {
             first_pinned_at: 5,
             last_verified_at: 5,
             user_approved_change_at: None,
+            mldsa_pubkey_hex: None,
+            kem_pubkey_hex: None,
         };
         let mut stored: HashMap<String, PinRecord> = HashMap::new();
         stored.insert(format!("{CIRCLE}:{USER}"), pin(SHARING));
         stored.insert(format!("{}:{}", CIRCLE, USER.to_uppercase()), pin(OTHER));
-        let marker = PinRecord { sharing_pubkey_hex: String::new(), signing_pubkey_hex: String::new(), first_pinned_at: 3, last_verified_at: 0, user_approved_change_at: None };
+        let marker = PinRecord { sharing_pubkey_hex: String::new(), signing_pubkey_hex: String::new(), first_pinned_at: 3, last_verified_at: 0, user_approved_change_at: None, mldsa_pubkey_hex: None, kem_pubkey_hex: None };
         stored.insert(format!("{UNCONFIRMED_ROTATION_PREFIX}{CIRCLE}"), marker.clone());
         stored.insert(format!("{UNCONFIRMED_ROTATION_PREFIX}{}", CIRCLE.to_uppercase()), marker);
         let store = MemStore::default();
@@ -14375,6 +18174,7 @@ mod canonical_ids {
             circle_keys_json: "{}".into(),
             pinned_keys_json: Some(serde_json::to_string(&stored).unwrap()),
             signing_private_key_b64: None,
+            pq_root_b64: None,
         });
         let cm = CryptoManager::new();
         cm.register_secure_storage(Box::new(store.clone()));
@@ -14485,6 +18285,7 @@ mod canonical_ids {
             circle_keys_json: circle_keys.to_string(),
             pinned_keys_json: Some(pins.to_string()),
             signing_private_key_b64: Some(b64.encode([0x22u8; 32])),
+            pq_root_b64: None,
         });
         let cm = CryptoManager::new();
         cm.register_secure_storage(Box::new(store.clone()));
@@ -14640,17 +18441,25 @@ mod canonical_ids {
             "wrap_circle_key_for_member_full", "prepare_key_rotation", "prepare_recorded_rotation", "create_key_chain_link",
             "import_key_chain_link", "import_refresh_records", "note_circle_has_records", "sign_circle_head", "sign_wrap",
             "sign_membership_statement", "sign_invitation_to_account", "sign_invitation_to_email", "sign_membership_admission",
-            "renew_invitation", "store_first_circle_key", "pin_member_keys", "approve_member_key_change", "forget_circle",
+            "renew_invitation", "store_first_circle_key", "store_first_circle_key_from_seal", "pin_member_keys",
+            "approve_member_key_change", "forget_circle", "pin_member_mldsa_key",
             "discard_unconfirmed_rotation", "prepare_recorded_circle_creation", "discard_circle_creation",
-            "finalize_circle_creation",
+            "finalize_circle_creation", "wrap_avatar_key_for_circle", "unwrap_avatar_key_for_circle",
+            "seal_circle_key_for_member",
         ];
         const PERSONAL_ALLOWLIST: &[(&str, &str)] = &[
             ("store_circle_key", "into a personal slot only this account's own wrap, under the slot's own id"),
+            ("store_circle_key_with_seal", "store_circle_key's rule: into a personal slot only this account's own wrap"),
             ("check_personal_key_adoption", "this account's own copy"),
             ("adopt_personal_key", "this account's own signed copy"),
             ("copy_personal_key", "between this device's two personal slots"),
             ("publishable_personal_key", "wrapped to this account's own key"),
             ("check_published_personal_copy", "reads this account's own copy"),
+            ("check_personal_key_adoption_from_seal", "this account's own copy, as a seal alone"),
+            ("adopt_personal_key_from_seal", "this account's own signed copy, as a seal alone"),
+            ("check_published_personal_copy_from_seal", "reads this account's own copy, as a seal alone"),
+            ("personal_copy_seal_alone_plan", "this account's own copy, sealed only to this account's own key (rule 5)"),
+            ("personal_copy_superseded_by_reset_from_seal", "this account's own copy, as a seal alone"),
             ("personal_key_taken_on_trust", "a fact about this device's own key"),
             ("personal_copy_superseded_by_reset", "reads this account's own copy"),
             ("sign_own_circle_key_wrap", "signs only a wrap to this device that opens to the key held"),
@@ -14672,6 +18481,8 @@ mod canonical_ids {
             ("envelope_encrypt_place", "a personal target"),
             ("wrap_place_key", "a personal place's key, under this account's key"),
             ("wrap_place_key_for_circle", "a personal place's key"),
+            ("wrap_avatar_key_for_self", "this account's picture key, under its personal key and no other"),
+            ("unwrap_avatar_key_for_self", "this account's picture key, with its personal keys and no other"),
             ("create_session_key", "a personal session key, sealed for this account"),
             ("derive_user_pseudonym", "one-way: the personal rows carry it"),
             ("derive_device_pseudonym", "one-way"),
@@ -14683,7 +18494,13 @@ mod canonical_ids {
         const NOT_A_KEY_PATH: &[&str] = &[
             "new", "register_secure_storage", "load_persisted_keys", "key_store_status", "drop_unreadable_entries", "persist_keys",
             "begin_bulk_key_import", "end_bulk_key_import", "generate_keypair", "import_private_key", "export_public_key",
+            // The account's post-quantum root and X-Wing key: no circle's key at all.
+            "import_pq_root_from_master_key", "has_pq_root", "account_kem_key_publication", "account_mldsa_key_publication",
+            "pq_root_base64", "import_pq_root", "note_vault_key_v2_base64", "check_note_share_seal", "open_note_share_seal",
+            "note_share_seal_mldsa_half",
             "import_previous_identities", "previous_vault_keys", "import_previous_identities_v2", "previous_signing_public_keys",
+            // An earlier identity's post-quantum root: Note vault keys, no circle's key.
+            "import_previous_identity_roots",
             "circle_key_taken_on_trust", "active_key_taken_on_trust", "active_key_came_via_previous_identity", "previous_identity_count",
             "holds_previous_identity", "decrypt_location", "decrypt_location_opened", "decrypt_location_bound",
             "decrypt_location_bound_for_user", "decrypt_data_v2", "decrypt_data_v2_opened", "decrypt_data", "decrypt_data_opened",
@@ -14698,10 +18515,11 @@ mod canonical_ids {
             "decrypt_timestamp", "encrypt_with_password", "encrypt_with_key", "generate_master_key", "decrypt_with_key",
             "encrypt_note", "decrypt_note", "decrypt_with_password", "decrypt_alert_conditions", "evaluate_place_alert",
             "evaluate_inactivity_alert", "generate_signing_keypair", "import_signing_private_key", "signing_public_key_hex",
-            "verify_wrap", "pinned_sharing_key", "pinned_signing_key", "compute_safety_number", "retain_member_pins",
+            "verify_wrap", "pinned_sharing_key", "pinned_signing_key", "pinned_mldsa_key", "verify_account_pq_keys", "compute_safety_number", "retain_member_pins",
             "export_member_pins", "import_member_pins", "generate_signing_keypair_detached", "refresh_eligibility", "chain_role",
             "refresh_head_versions", "circle_has_refresh_records", "is_behind", "newest_held_version",
             "verify_circle_head", "verify_own_membership_statement", "verify_membership_statement", "parse_membership_statement",
+            "generate_avatar_key", "seal_avatar", "open_avatar",
         ];
         let exported = exported_methods();
         assert!(exported.len() > 100, "the sweep reads the exported blocks");
@@ -14740,6 +18558,14 @@ mod canonical_ids {
             cm.note_circle_has_records(s());
             assert!(!cm.circle_has_refresh_records(PERSONAL_KEY_ID.into()), "latch with {spelled}");
             refused(cm.sign_circle_head(s(), me.into()).map(|_| ()), "head", &spelled);
+            let picture = "0d0d0d0d-1e1e-4f2f-8a3a-4b4b4b4b4b4b";
+            refused(cm.wrap_avatar_key_for_circle(s(), hex::encode([0x2a; 32]), me.into(), picture.into()).map(|_| ()), "picture key wrap", &spelled);
+            refused(cm.unwrap_avatar_key_for_circle(s(), 1, me.into(), picture.into(), vec![7; 24], vec![0; 48]).map(|_| ()), "picture key unwrap", &spelled);
+            refused(
+                cm.seal_circle_key_for_member(s(), 1, me.into(), USER.into(), "pingolin.sig.v1.rotation_member_wrap".into(), None, None, None, None).map(|_| ()),
+                "seal",
+                &spelled,
+            );
             let params = SignWrapParams {
                 domain: DOMAIN_CIRCLE_MEMBER_WRAP.to_string(),
                 sender_user_id: me.into(),
@@ -14778,10 +18604,16 @@ mod canonical_ids {
                 subject_departed_or_tombstoned: false,
                 invitation_withdrawn_or_dead: false,
             };
-            refused(cm.renew_invitation(s(), me.into(), hex::encode(&bytes), hex::encode(signature), OTHER.into(), OTHER.into(), facts).map(|_| ()), "renewal", &spelled);
+            refused(cm.renew_invitation(s(), me.into(), hex::encode(&bytes), hex::encode(signature), OTHER.into(), OTHER.into(), facts, None).map(|_| ()), "renewal", &spelled);
             refused(cm.store_first_circle_key(s(), "00".repeat(48), member.clone(), 1, USER.into(), me.into(), "00".repeat(64), SIGNING.into(), None), "first key", &spelled);
+            refused(cm.store_first_circle_key_from_seal(s(), 1, USER.into(), me.into(), "00".repeat(1193), "00".repeat(64), SIGNING.into(), None, None), "first key from a seal", &spelled);
             refused(cm.pin_member_keys(s(), USER.into(), SHARING.into(), SIGNING.into()).map(|_| ()), "pin", &spelled);
             refused(cm.approve_member_key_change(s(), USER.into(), SHARING.into(), SIGNING.into()), "approval", &spelled);
+            refused(
+                cm.pin_member_mldsa_key(s(), USER.into(), SHARING.into(), SIGNING.into(), "00".repeat(1216), "00".repeat(1952), "00".repeat(64), "00".repeat(3309)).map(|_| ()),
+                "ML-DSA pin",
+                &spelled,
+            );
             assert!(!cm.forget_circle(s()), "forget with {spelled}");
             // An unconfirmed rotation an older SDK kept for the slot: never discarded.
             cm.unconfirmed_rotations.write().unwrap().insert(CircleKey::of(PERSONAL_KEY_ID), 1);
@@ -14807,5 +18639,509 @@ mod canonical_ids {
             }
             assert!(held_key(&cm, PERSONAL_KEY_ID, 1).map_or(false, |key| key == [0x40; 32]), "{spelled}: the personal key stays");
         }
+    }
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    //! Profile pictures: a picture sealed under its own key, and that key
+    //! wrapped for a circle's members and for its owner.
+
+    use super::*;
+    use chacha20poly1305::aead::Payload;
+
+    const OWNER: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+    const CIRCLE: &str = "c1d2e3f4-0516-4273-8495-a6b7c8d9eaf0";
+    const AVATAR: &str = "e9f8d7c6-b5a4-4938-a271-605f4e3d2c1b";
+    /// Another person, circle and picture.
+    const OTHER_OWNER: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5e";
+    const OTHER_CIRCLE: &str = "c1d2e3f4-0516-4273-8495-a6b7c8d9eaf1";
+    const OTHER_AVATAR: &str = "e9f8d7c6-b5a4-4938-a271-605f4e3d2c1c";
+
+    const AVATAR_KEY: [u8; 32] = [0x2a; 32];
+    const CIRCLE_KEY: [u8; 32] = [0x42; 32];
+    const PERSONAL_KEY: [u8; 32] = [0x51; 32];
+    const NONCE: [u8; 24] = [0x07; 24];
+
+    // Locked, byte for byte the same in the web's crypto.aad.test.ts. The
+    // circle's wrap is at key version 3; the AAD at 0x010203 pins the order of
+    // the version's bytes.
+    const IMAGE_AAD: &str = "d06cafab79070a7de031f617d23a23c3527863f28d4f6b31fa0110051f655e2f";
+    const CIRCLE_WRAP_AAD: &str = "63ebc577d9ba7fa78785e76f8aae9f6d391879206b22b9ffe4ea4acbf6bdc319";
+    const CIRCLE_WRAP_AAD_V010203: &str = "1f70fa83e2ba3506eb9058d4824247ffe93e99195544e579de1b0e82302d7527";
+    const OWNER_WRAP_AAD: &str = "583077e07463933d1f1cf004956cc6346ef4e44d3df5d0bbc5919a604bc30ec7";
+    const SEALED_IMAGE: &str = "c3ed57a7f910ae38a0d83ca8c43bd2ad77a2086476252b62aa86db62baab52649bf2c64ba3de9fede3faceb27873a083";
+    const CIRCLE_WRAP: &str = "dd26af42496bb489638ed7616fe72a06b2f1550c40474dfd5c9d011ac931953e4d143f8fb11063e69571588897420e16";
+    const OWNER_WRAP: &str = "a1444fcf07b36181ebad088f3a99aeebddb0cb62678ba988085d643f8d5f6512c0bc5d7fd681e522ee7f1247cdf3f53d";
+
+    /// The picture of the vectors: the bytes 0 to 31.
+    fn image() -> Vec<u8> {
+        (0u8..32).collect()
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        hex::decode(text).unwrap()
+    }
+
+    /// `bytes` with one bit of byte `at` flipped.
+    fn flipped(bytes: &[u8], at: usize) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        out[at] ^= 1;
+        out
+    }
+
+    /// Hold `key` at `version` for `slot`; the newest held is the one in use. A
+    /// version below 1 is a retired personal key: held, never in use.
+    fn hold(cm: &CryptoManager, slot: &str, version: i32, key: [u8; 32]) {
+        cm.circle_keys.write().unwrap().entry(CircleKey::of(slot)).or_default().insert(version, Zeroizing::new(key.to_vec()));
+        if version >= 1 {
+            let mut active = cm.active_key_version.write().unwrap();
+            let newest = active.entry(CircleKey::of(slot)).or_insert(version);
+            *newest = (*newest).max(version);
+        }
+    }
+
+    fn seal_picture(cm: &CryptoManager, key: &str, image: Vec<u8>) -> AvatarSealed {
+        cm.seal_avatar(key.into(), OWNER.into(), AVATAR.into(), image).unwrap()
+    }
+
+    fn open_picture(cm: &CryptoManager, key: &str, owner: &str, avatar: &str, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, MobileError> {
+        cm.open_avatar(key.into(), owner.into(), avatar.into(), nonce.to_vec(), ciphertext.to_vec())
+    }
+
+    fn wrap_for(cm: &CryptoManager, circle: &str, key: &str) -> Result<AvatarKeyWrap, MobileError> {
+        cm.wrap_avatar_key_for_circle(circle.into(), key.into(), OWNER.into(), AVATAR.into())
+    }
+
+    fn unwrap_for(cm: &CryptoManager, circle: &str, version: i32, owner: &str, avatar: &str, nonce: &[u8], wrapped: &[u8]) -> Result<String, MobileError> {
+        cm.unwrap_avatar_key_for_circle(circle.into(), version, owner.into(), avatar.into(), nonce.to_vec(), wrapped.to_vec())
+    }
+
+    fn wrap_own(cm: &CryptoManager, key: &str) -> Result<AvatarKeyWrap, MobileError> {
+        cm.wrap_avatar_key_for_self(key.into(), OWNER.into(), AVATAR.into())
+    }
+
+    fn unwrap_own(cm: &CryptoManager, owner: &str, avatar: &str, nonce: &[u8], wrapped: &[u8]) -> Result<String, MobileError> {
+        cm.unwrap_avatar_key_for_self(owner.into(), avatar.into(), nonce.to_vec(), wrapped.to_vec())
+    }
+
+    /// Opened with no SDK code but the cipher: the key, the nonce and the AAD given.
+    fn open_raw(key: [u8; 32], nonce: &[u8], ciphertext: &[u8], aad: &str) -> Option<Vec<u8>> {
+        let nonce: [u8; 24] = nonce.try_into().ok()?;
+        XChaCha20Poly1305::new(&key.into()).decrypt(&XNonce::from(nonce), Payload { msg: ciphertext, aad: &unhex(aad) }).ok()
+    }
+
+    fn tag_fails<T: std::fmt::Debug>(result: Result<T, MobileError>, what: &str) {
+        assert!(matches!(result, Err(MobileError::DecryptionFailed)), "{what}: {result:?}");
+    }
+
+    fn key_not_found<T: std::fmt::Debug>(result: Result<T, MobileError>, what: &str) {
+        assert!(matches!(result, Err(MobileError::KeyNotFound(_))), "{what}: {result:?}");
+    }
+
+    fn bad_input<T: std::fmt::Debug>(result: Result<T, MobileError>, what: &str) {
+        assert!(matches!(result, Err(MobileError::InvalidInput(_))), "{what}: {result:?}");
+    }
+
+    fn bad_key<T: std::fmt::Debug>(result: Result<T, MobileError>, what: &str) {
+        assert!(matches!(result, Err(MobileError::InvalidKey)), "{what}: {result:?}");
+    }
+
+    #[test]
+    fn avatar_aad_cross_language_vector() {
+        assert_eq!(hex::encode(avatar_image_aad(OWNER, AVATAR)), IMAGE_AAD);
+        assert_eq!(hex::encode(avatar_wrap_circle_aad(CIRCLE, 3, OWNER, AVATAR)), CIRCLE_WRAP_AAD);
+        assert_eq!(hex::encode(avatar_wrap_circle_aad(CIRCLE, 0x010203, OWNER, AVATAR)), CIRCLE_WRAP_AAD_V010203);
+        assert_eq!(hex::encode(avatar_wrap_owner_aad(OWNER, AVATAR)), OWNER_WRAP_AAD);
+    }
+
+    #[test]
+    fn avatar_ciphertext_cross_language_vector() {
+        // The three ciphertexts, from the cipher alone.
+        let seal_raw = |key: [u8; 32], plain: &[u8], aad: &str| {
+            hex::encode(XChaCha20Poly1305::new(&key.into()).encrypt(&XNonce::from(NONCE), Payload { msg: plain, aad: &unhex(aad) }).unwrap())
+        };
+        assert_eq!(seal_raw(AVATAR_KEY, &image(), IMAGE_AAD), SEALED_IMAGE);
+        assert_eq!(seal_raw(CIRCLE_KEY, &AVATAR_KEY, CIRCLE_WRAP_AAD), CIRCLE_WRAP);
+        assert_eq!(seal_raw(PERSONAL_KEY, &AVATAR_KEY, OWNER_WRAP_AAD), OWNER_WRAP);
+
+        // Read: each opens through the SDK.
+        let cm = CryptoManager::new();
+        hold(&cm, CIRCLE, 3, CIRCLE_KEY);
+        hold(&cm, PERSONAL_KEY_ID, 1, PERSONAL_KEY);
+        let key = hex::encode(AVATAR_KEY);
+        assert_eq!(open_picture(&cm, &key, OWNER, AVATAR, &NONCE, &unhex(SEALED_IMAGE)).unwrap(), image());
+        assert_eq!(unwrap_for(&cm, CIRCLE, 3, OWNER, AVATAR, &NONCE, &unhex(CIRCLE_WRAP)).unwrap(), key);
+        assert_eq!(unwrap_own(&cm, OWNER, AVATAR, &NONCE, &unhex(OWNER_WRAP)).unwrap(), key);
+
+        // Written: what the SDK seals opens under the locked AADs, with the
+        // nonce it drew. The avatar key is what is wrapped, never what wraps.
+        let sealed = seal_picture(&cm, &key, image());
+        assert_eq!(open_raw(AVATAR_KEY, &sealed.nonce, &sealed.ciphertext, IMAGE_AAD).unwrap(), image());
+        let shared = wrap_for(&cm, CIRCLE, &key).unwrap();
+        assert_eq!((shared.key_version, shared.nonce.len(), shared.wrapped.len()), (3, 24, 48));
+        assert_eq!(open_raw(CIRCLE_KEY, &shared.nonce, &shared.wrapped, CIRCLE_WRAP_AAD).unwrap(), AVATAR_KEY);
+        let own = wrap_own(&cm, &key).unwrap();
+        assert_eq!((own.key_version, own.nonce.len(), own.wrapped.len()), (0, 24, 48));
+        assert_eq!(open_raw(PERSONAL_KEY, &own.nonce, &own.wrapped, OWNER_WRAP_AAD).unwrap(), AVATAR_KEY);
+    }
+
+    #[test]
+    fn a_member_opens_the_picture_a_circles_key_unlocks() {
+        let owner = CryptoManager::new();
+        let member = CryptoManager::new();
+        hold(&owner, CIRCLE, 1, CIRCLE_KEY);
+        hold(&owner, PERSONAL_KEY_ID, 1, PERSONAL_KEY);
+        hold(&member, CIRCLE, 1, CIRCLE_KEY);
+        let key = owner.generate_avatar_key();
+        let sealed = seal_picture(&owner, &key, image());
+        let shared = wrap_for(&owner, CIRCLE, &key).unwrap();
+        let own = wrap_own(&owner, &key).unwrap();
+        // The member gets the key from the circle's wrap, and the picture with it.
+        let opened = unwrap_for(&member, CIRCLE, shared.key_version, OWNER, AVATAR, &shared.nonce, &shared.wrapped).unwrap();
+        assert_eq!(opened, key);
+        assert_eq!(open_picture(&member, &opened, OWNER, AVATAR, &sealed.nonce, &sealed.ciphertext).unwrap(), image());
+        // The owner's wrap is the owner's: a member's device can't open it.
+        key_not_found(unwrap_own(&member, OWNER, AVATAR, &own.nonce, &own.wrapped), "the owner's wrap, no personal key");
+        hold(&member, PERSONAL_KEY_ID, 1, [0x77; 32]);
+        tag_fails(unwrap_own(&member, OWNER, AVATAR, &own.nonce, &own.wrapped), "the owner's wrap, the member's personal key");
+        // A device outside the circle opens nothing.
+        let outside = CryptoManager::new();
+        hold(&outside, OTHER_CIRCLE, 1, [0x43; 32]);
+        key_not_found(unwrap_for(&outside, CIRCLE, 1, OWNER, AVATAR, &shared.nonce, &shared.wrapped), "no key of the circle's");
+    }
+
+    #[test]
+    fn a_picture_opens_only_as_its_owners_under_its_own_id() {
+        let cm = CryptoManager::new();
+        let key = cm.generate_avatar_key();
+        let AvatarSealed { nonce, ciphertext } = seal_picture(&cm, &key, image());
+        assert_eq!(open_picture(&cm, &key, OWNER, AVATAR, &nonce, &ciphertext).unwrap(), image());
+        tag_fails(open_picture(&cm, &key, OTHER_OWNER, AVATAR, &nonce, &ciphertext), "another owner");
+        tag_fails(open_picture(&cm, &key, OWNER, OTHER_AVATAR, &nonce, &ciphertext), "another picture's id");
+        tag_fails(open_picture(&cm, &key, AVATAR, OWNER, &nonce, &ciphertext), "owner and id exchanged");
+        tag_fails(open_picture(&cm, &cm.generate_avatar_key(), OWNER, AVATAR, &nonce, &ciphertext), "another key");
+        for at in 0..ciphertext.len() {
+            tag_fails(open_picture(&cm, &key, OWNER, AVATAR, &nonce, &flipped(&ciphertext, at)), &format!("ciphertext byte {at}"));
+        }
+        for at in 0..nonce.len() {
+            tag_fails(open_picture(&cm, &key, OWNER, AVATAR, &flipped(&nonce, at), &ciphertext), &format!("nonce byte {at}"));
+        }
+        tag_fails(open_picture(&cm, &key, OWNER, AVATAR, &nonce, &ciphertext[..ciphertext.len() - 1]), "a byte short");
+        tag_fails(open_picture(&cm, &key, OWNER, AVATAR, &nonce, &[&ciphertext[..], &[0]].concat()), "a byte long");
+    }
+
+    #[test]
+    fn a_circles_wrap_opens_only_for_its_circle_version_owner_and_picture() {
+        // The same key bytes in two circles and at two versions: what is refused
+        // here is refused by what the wrap is bound to, not by another key.
+        let cm = CryptoManager::new();
+        for circle in [CIRCLE, OTHER_CIRCLE] {
+            hold(&cm, circle, 1, CIRCLE_KEY);
+        }
+        let key = cm.generate_avatar_key();
+        let AvatarKeyWrap { key_version, nonce, wrapped } = wrap_for(&cm, CIRCLE, &key).unwrap();
+        assert_eq!(key_version, 1);
+        for circle in [CIRCLE, OTHER_CIRCLE] {
+            hold(&cm, circle, 2, CIRCLE_KEY);
+        }
+        assert_eq!(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &nonce, &wrapped).unwrap(), key);
+        tag_fails(unwrap_for(&cm, OTHER_CIRCLE, 1, OWNER, AVATAR, &nonce, &wrapped), "another circle");
+        tag_fails(unwrap_for(&cm, CIRCLE, 2, OWNER, AVATAR, &nonce, &wrapped), "a v1 wrap claimed to be v2's");
+        tag_fails(unwrap_for(&cm, CIRCLE, 1, OTHER_OWNER, AVATAR, &nonce, &wrapped), "another owner");
+        tag_fails(unwrap_for(&cm, CIRCLE, 1, OWNER, OTHER_AVATAR, &nonce, &wrapped), "another picture");
+        tag_fails(unwrap_for(&cm, CIRCLE, 1, AVATAR, OWNER, &nonce, &wrapped), "owner and picture exchanged");
+        for at in 0..wrapped.len() {
+            tag_fails(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &nonce, &flipped(&wrapped, at)), &format!("wrapped byte {at}"));
+        }
+        for at in 0..nonce.len() {
+            tag_fails(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &flipped(&nonce, at), &wrapped), &format!("nonce byte {at}"));
+        }
+    }
+
+    #[test]
+    fn a_circles_wrap_opens_with_the_key_held_at_exactly_its_version() {
+        let cm = CryptoManager::new();
+        hold(&cm, CIRCLE, 1, [0x11; 32]);
+        let key = cm.generate_avatar_key();
+        let v1 = wrap_for(&cm, CIRCLE, &key).unwrap();
+        hold(&cm, CIRCLE, 2, [0x12; 32]);
+        let v2 = wrap_for(&cm, CIRCLE, &key).unwrap();
+        assert_eq!((v1.key_version, v2.key_version), (1, 2), "each under the key in use then");
+        // After the rotation the earlier wrap still opens, at its own version.
+        assert_eq!(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &v1.nonce, &v1.wrapped).unwrap(), key);
+        assert_eq!(unwrap_for(&cm, CIRCLE, 2, OWNER, AVATAR, &v2.nonce, &v2.wrapped).unwrap(), key);
+        // The version named is the only one tried, whichever is held.
+        tag_fails(unwrap_for(&cm, CIRCLE, 2, OWNER, AVATAR, &v1.nonce, &v1.wrapped), "v1's wrap at v2");
+        tag_fails(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &v2.nonce, &v2.wrapped), "v2's wrap at v1");
+        for version in [3, 0, -1, i32::MIN, i32::MAX] {
+            key_not_found(unwrap_for(&cm, CIRCLE, version, OWNER, AVATAR, &v2.nonce, &v2.wrapped), &format!("v{version} is not held"));
+        }
+        let joined_later = CryptoManager::new();
+        hold(&joined_later, CIRCLE, 2, [0x12; 32]);
+        key_not_found(unwrap_for(&joined_later, CIRCLE, 1, OWNER, AVATAR, &v1.nonce, &v1.wrapped), "a version from before the join");
+        assert_eq!(unwrap_for(&joined_later, CIRCLE, 2, OWNER, AVATAR, &v2.nonce, &v2.wrapped).unwrap(), key);
+    }
+
+    #[test]
+    fn a_circles_wrap_is_made_under_the_key_in_use_or_not_at_all() {
+        let key = hex::encode(AVATAR_KEY);
+        let cm = CryptoManager::new();
+        key_not_found(wrap_for(&cm, CIRCLE, &key), "no key held");
+        // Held, but the key store can't be read: nothing is sealed for a circle,
+        // and what is held still reads.
+        hold(&cm, CIRCLE, 1, CIRCLE_KEY);
+        let shared = wrap_for(&cm, CIRCLE, &key).unwrap();
+        cm.load_state.store(LOAD_FAILED, Ordering::Release);
+        key_not_found(wrap_for(&cm, CIRCLE, &key), "the store can't be read");
+        assert_eq!(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &shared.nonce, &shared.wrapped).unwrap(), key);
+        // A circle with refresh records: the version it accepted, never a newer
+        // key merely held; nothing once its chain forked.
+        let cm = CryptoManager::new();
+        cm.generate_keypair();
+        cm.generate_signing_keypair();
+        cm.prepare_recorded_circle_creation(OWNER.into(), CIRCLE.into()).unwrap();
+        assert_eq!(wrap_for(&cm, CIRCLE, &key).unwrap().key_version, 1);
+        hold(&cm, CIRCLE, 2, [0x12; 32]);
+        let accepted = wrap_for(&cm, CIRCLE, &key).unwrap();
+        assert_eq!(accepted.key_version, 1, "v2's record was not accepted here");
+        cm.refresh.write().unwrap().get_mut(&CircleKey::of(CIRCLE)).unwrap().forked = true;
+        key_not_found(wrap_for(&cm, CIRCLE, &key), "a forked chain");
+        assert_eq!(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &accepted.nonce, &accepted.wrapped).unwrap(), key);
+    }
+
+    #[test]
+    fn the_owners_wrap_a_circles_wrap_and_a_picture_never_open_as_one_another() {
+        // One key everywhere, so only the domains tell the three apart (and a
+        // place key's wrap, which has their size).
+        let cm = CryptoManager::new();
+        hold(&cm, CIRCLE, 1, AVATAR_KEY);
+        hold(&cm, PERSONAL_KEY_ID, 1, AVATAR_KEY);
+        let key = hex::encode(AVATAR_KEY);
+        let shared = wrap_for(&cm, CIRCLE, &key).unwrap();
+        let own = wrap_own(&cm, &key).unwrap();
+        let picture = seal_picture(&cm, &key, image());
+        assert_eq!(picture.ciphertext.len(), shared.wrapped.len(), "the same shape");
+        tag_fails(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &own.nonce, &own.wrapped), "the owner's wrap as the circle's");
+        tag_fails(unwrap_own(&cm, OWNER, AVATAR, &shared.nonce, &shared.wrapped), "the circle's wrap as the owner's");
+        tag_fails(open_picture(&cm, &key, OWNER, AVATAR, &shared.nonce, &shared.wrapped), "the circle's wrap as a picture");
+        tag_fails(open_picture(&cm, &key, OWNER, AVATAR, &own.nonce, &own.wrapped), "the owner's wrap as a picture");
+        tag_fails(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &picture.nonce, &picture.ciphertext), "a picture as the circle's wrap");
+        tag_fails(unwrap_own(&cm, OWNER, AVATAR, &picture.nonce, &picture.ciphertext), "a picture as the owner's wrap");
+        let place = cm.wrap_place_key_for_circle(CIRCLE.into(), key.clone(), OWNER.into(), AVATAR.into()).unwrap();
+        tag_fails(
+            unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &unhex(&place.wrapped_key_nonce), &unhex(&place.wrapped_key)),
+            "a place key's wrap as a picture key's",
+        );
+        tag_fails(cm.unwrap_place_key(CIRCLE.into(), hex::encode(&shared.wrapped), hex::encode(&shared.nonce)), "a picture key's wrap as a place key's");
+        // Each opens as what it is.
+        assert_eq!(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &shared.nonce, &shared.wrapped).unwrap(), key);
+        assert_eq!(unwrap_own(&cm, OWNER, AVATAR, &own.nonce, &own.wrapped).unwrap(), key);
+        assert_eq!(open_picture(&cm, &key, OWNER, AVATAR, &picture.nonce, &picture.ciphertext).unwrap(), image());
+    }
+
+    #[test]
+    fn the_owners_wrap_is_bound_to_its_owner_and_picture() {
+        let cm = CryptoManager::new();
+        hold(&cm, PERSONAL_KEY_ID, 1, PERSONAL_KEY);
+        let key = cm.generate_avatar_key();
+        let AvatarKeyWrap { key_version, nonce, wrapped } = wrap_own(&cm, &key).unwrap();
+        assert_eq!(key_version, 0);
+        assert_eq!(unwrap_own(&cm, OWNER, AVATAR, &nonce, &wrapped).unwrap(), key);
+        tag_fails(unwrap_own(&cm, OTHER_OWNER, AVATAR, &nonce, &wrapped), "another owner");
+        tag_fails(unwrap_own(&cm, OWNER, OTHER_AVATAR, &nonce, &wrapped), "another picture");
+        tag_fails(unwrap_own(&cm, AVATAR, OWNER, &nonce, &wrapped), "owner and picture exchanged");
+        for at in 0..wrapped.len() {
+            tag_fails(unwrap_own(&cm, OWNER, AVATAR, &nonce, &flipped(&wrapped, at)), &format!("wrapped byte {at}"));
+        }
+        for at in 0..nonce.len() {
+            tag_fails(unwrap_own(&cm, OWNER, AVATAR, &flipped(&nonce, at), &wrapped), &format!("nonce byte {at}"));
+        }
+    }
+
+    #[test]
+    fn the_owners_wrap_uses_the_personal_key_in_use_and_opens_with_any_held() {
+        let key = hex::encode(AVATAR_KEY);
+        // No personal key: a circle's key never stands in for it.
+        let cm = CryptoManager::new();
+        hold(&cm, CIRCLE, 1, CIRCLE_KEY);
+        key_not_found(wrap_own(&cm, &key), "no personal key");
+        let (nonce, wrapped) = seal_bytes_aad(&CIRCLE_KEY, &AVATAR_KEY, &avatar_wrap_owner_aad(OWNER, AVATAR)).unwrap();
+        key_not_found(unwrap_own(&cm, OWNER, AVATAR, &nonce, &wrapped), "no personal key held");
+        // With one, it is the only key used.
+        hold(&cm, PERSONAL_KEY_ID, 1, [0x51; 32]);
+        tag_fails(unwrap_own(&cm, OWNER, AVATAR, &nonce, &wrapped), "a circle's key opens no owner's wrap");
+        let first = wrap_own(&cm, &key).unwrap();
+        assert!(open_raw([0x51; 32], &first.nonce, &first.wrapped, OWNER_WRAP_AAD).is_some());
+        // Replaced: the old key retired (read only), the new one in use.
+        hold(&cm, PERSONAL_KEY_ID, 0, [0x51; 32]);
+        hold(&cm, PERSONAL_KEY_ID, 1, [0x52; 32]);
+        let second = wrap_own(&cm, &key).unwrap();
+        assert!(open_raw([0x52; 32], &second.nonce, &second.wrapped, OWNER_WRAP_AAD).is_some(), "the key in use");
+        assert_eq!(unwrap_own(&cm, OWNER, AVATAR, &first.nonce, &first.wrapped).unwrap(), key, "under the retired key");
+        assert_eq!(unwrap_own(&cm, OWNER, AVATAR, &second.nonce, &second.wrapped).unwrap(), key);
+        let (nonce, wrapped) = seal_bytes_aad(&[0x53; 32], &AVATAR_KEY, &avatar_wrap_owner_aad(OWNER, AVATAR)).unwrap();
+        tag_fails(unwrap_own(&cm, OWNER, AVATAR, &nonce, &wrapped), "a personal key not held");
+        // Only a retired key held: nothing new is wrapped, the old wrap opens.
+        let only_retired = CryptoManager::new();
+        hold(&only_retired, PERSONAL_KEY_ID, 0, [0x51; 32]);
+        key_not_found(wrap_own(&only_retired, &key), "only a retired key");
+        assert_eq!(unwrap_own(&only_retired, OWNER, AVATAR, &first.nonce, &first.wrapped).unwrap(), key);
+        // Android's "self" slot: in use when the nil one holds none, and read
+        // beside it when it does.
+        let android = CryptoManager::new();
+        hold(&android, ANDROID_PERSONAL_KEY_SLOT, 1, [0x51; 32]);
+        let own = wrap_own(&android, &key).unwrap();
+        assert!(open_raw([0x51; 32], &own.nonce, &own.wrapped, OWNER_WRAP_AAD).is_some());
+        hold(&android, PERSONAL_KEY_ID, 1, [0x52; 32]);
+        let own = wrap_own(&android, &key).unwrap();
+        assert!(open_raw([0x52; 32], &own.nonce, &own.wrapped, OWNER_WRAP_AAD).is_some(), "the nil slot's first");
+        assert_eq!(unwrap_own(&android, OWNER, AVATAR, &first.nonce, &first.wrapped).unwrap(), key, "under the \"self\" slot's key");
+    }
+
+    #[test]
+    fn the_circle_functions_refuse_every_spelling_of_a_personal_slot() {
+        let nil = uuid::Uuid::nil();
+        let key = hex::encode(AVATAR_KEY);
+        let slots =
+            [PERSONAL_KEY_ID.to_string(), nil.simple().to_string(), nil.braced().to_string(), nil.urn().to_string(), ANDROID_PERSONAL_KEY_SLOT.to_string()];
+        for slot in slots {
+            let cm = CryptoManager::new();
+            hold(&cm, &slot, 1, PERSONAL_KEY);
+            let refused = |result: Result<(), MobileError>| {
+                assert!(matches!(&result, Err(MobileError::InvalidInput(why)) if why.contains("personal key slot")), "{slot}: {result:?}");
+            };
+            refused(wrap_for(&cm, &slot, &key).map(|_| ()));
+            // A wrap that would open, were the slot a circle.
+            let aad = avatar_wrap_circle_aad(CircleKey::of(&slot).as_str(), 1, OWNER, AVATAR);
+            let (nonce, wrapped) = seal_bytes_aad(&PERSONAL_KEY, &AVATAR_KEY, &aad).unwrap();
+            assert_eq!(open_avatar_key(&PERSONAL_KEY, &nonce, &wrapped, &aad).unwrap(), key);
+            refused(unwrap_for(&cm, &slot, 1, OWNER, AVATAR, &nonce, &wrapped).map(|_| ()));
+            // The owner's pair is the slot's only use.
+            let own = wrap_own(&cm, &key).unwrap();
+            assert_eq!(unwrap_own(&cm, OWNER, AVATAR, &own.nonce, &own.wrapped).unwrap(), key);
+        }
+    }
+
+    #[test]
+    fn ids_are_bound_in_their_one_spelling_and_a_non_uuid_is_refused() {
+        let cm = CryptoManager::new();
+        hold(&cm, CIRCLE, 1, CIRCLE_KEY);
+        hold(&cm, PERSONAL_KEY_ID, 1, PERSONAL_KEY);
+        let key = cm.generate_avatar_key();
+        let spelled = |id: &str, n: usize| {
+            let uuid = uuid::Uuid::parse_str(id).unwrap();
+            [id.to_uppercase(), uuid.simple().to_string(), uuid.braced().to_string(), uuid.urn().to_string()][n].clone()
+        };
+        for n in 0..4 {
+            let (circle, owner, avatar) = (spelled(CIRCLE, n), spelled(OWNER, n), spelled(AVATAR, n));
+            // Sealed under another spelling, opened under the one.
+            let sealed = cm.seal_avatar(key.clone(), owner.clone(), avatar.clone(), image()).unwrap();
+            assert_eq!(open_picture(&cm, &key, OWNER, AVATAR, &sealed.nonce, &sealed.ciphertext).unwrap(), image());
+            let shared = cm.wrap_avatar_key_for_circle(circle.clone(), key.clone(), owner.clone(), avatar.clone()).unwrap();
+            assert_eq!(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &shared.nonce, &shared.wrapped).unwrap(), key);
+            let own = cm.wrap_avatar_key_for_self(key.clone(), owner.clone(), avatar.clone()).unwrap();
+            assert_eq!(unwrap_own(&cm, OWNER, AVATAR, &own.nonce, &own.wrapped).unwrap(), key);
+            // And the other way round.
+            let sealed = seal_picture(&cm, &key, image());
+            assert_eq!(open_picture(&cm, &key, &owner, &avatar, &sealed.nonce, &sealed.ciphertext).unwrap(), image());
+            let shared = wrap_for(&cm, CIRCLE, &key).unwrap();
+            assert_eq!(unwrap_for(&cm, &circle, 1, &owner, &avatar, &shared.nonce, &shared.wrapped).unwrap(), key);
+            let own = wrap_own(&cm, &key).unwrap();
+            assert_eq!(unwrap_own(&cm, &owner, &avatar, &own.nonce, &own.wrapped).unwrap(), key);
+        }
+        let sealed = seal_picture(&cm, &key, image());
+        let shared = wrap_for(&cm, CIRCLE, &key).unwrap();
+        let own = wrap_own(&cm, &key).unwrap();
+        for bad in ["", "not-a-uuid", "temp_0011223344556677", " a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"] {
+            for (owner, avatar) in [(bad, AVATAR), (OWNER, bad)] {
+                bad_input(cm.seal_avatar(key.clone(), owner.into(), avatar.into(), image()), bad);
+                bad_input(open_picture(&cm, &key, owner, avatar, &sealed.nonce, &sealed.ciphertext), bad);
+                bad_input(cm.wrap_avatar_key_for_circle(CIRCLE.into(), key.clone(), owner.into(), avatar.into()), bad);
+                bad_input(unwrap_for(&cm, CIRCLE, 1, owner, avatar, &shared.nonce, &shared.wrapped), bad);
+                bad_input(cm.wrap_avatar_key_for_self(key.clone(), owner.into(), avatar.into()), bad);
+                bad_input(unwrap_own(&cm, owner, avatar, &own.nonce, &own.wrapped), bad);
+            }
+            // A circle still under its temporary id has nothing wrapped for it,
+            // even with its key held.
+            hold(&cm, bad, 1, CIRCLE_KEY);
+            bad_input(wrap_for(&cm, bad, &key), bad);
+            bad_input(unwrap_for(&cm, bad, 1, OWNER, AVATAR, &shared.nonce, &shared.wrapped), bad);
+        }
+    }
+
+    #[test]
+    fn a_wrong_length_is_an_error_everywhere() {
+        let cm = CryptoManager::new();
+        hold(&cm, CIRCLE, 1, CIRCLE_KEY);
+        hold(&cm, PERSONAL_KEY_ID, 1, PERSONAL_KEY);
+        let key = cm.generate_avatar_key();
+        let sealed = seal_picture(&cm, &key, image());
+        let shared = wrap_for(&cm, CIRCLE, &key).unwrap();
+        let own = wrap_own(&cm, &key).unwrap();
+        // The avatar key: 64 hex characters.
+        for bad in [String::new(), key[..62].to_string(), key[..63].to_string(), format!("{key}0"), format!("{key}00"), "zz".repeat(32), "é".repeat(32)] {
+            bad_key(cm.seal_avatar(bad.clone(), OWNER.into(), AVATAR.into(), image()), &bad);
+            bad_key(open_picture(&cm, &bad, OWNER, AVATAR, &sealed.nonce, &sealed.ciphertext), &bad);
+            bad_key(wrap_for(&cm, CIRCLE, &bad), &bad);
+            bad_key(wrap_own(&cm, &bad), &bad);
+        }
+        // Nonces: 24 bytes.
+        for len in [0, 12, 23, 25, 48] {
+            let nonce = vec![7u8; len];
+            bad_input(open_picture(&cm, &key, OWNER, AVATAR, &nonce, &sealed.ciphertext), &format!("{len} byte nonce"));
+            bad_input(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &nonce, &shared.wrapped), &format!("{len} byte nonce"));
+            bad_input(unwrap_own(&cm, OWNER, AVATAR, &nonce, &own.wrapped), &format!("{len} byte nonce"));
+        }
+        // Wrapped keys: 48 bytes, even where a longer one would open.
+        for len in [0, 16, 32, 47, 49, 64] {
+            let wrapped = vec![7u8; len];
+            bad_input(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &shared.nonce, &wrapped), &format!("{len} byte wrap"));
+            bad_input(unwrap_own(&cm, OWNER, AVATAR, &own.nonce, &wrapped), &format!("{len} byte wrap"));
+        }
+        for short_or_long in [vec![0x2a; 31], vec![0x2a; 33]] {
+            let (nonce, wrapped) = seal_bytes_aad(&CIRCLE_KEY, &short_or_long, &avatar_wrap_circle_aad(CIRCLE, 1, OWNER, AVATAR)).unwrap();
+            bad_input(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &nonce, &wrapped), "a genuine wrap of another length");
+            let (nonce, wrapped) = seal_bytes_aad(&PERSONAL_KEY, &short_or_long, &avatar_wrap_owner_aad(OWNER, AVATAR)).unwrap();
+            bad_input(unwrap_own(&cm, OWNER, AVATAR, &nonce, &wrapped), "a genuine wrap of another length");
+        }
+        // Pictures: 1 to 131056 bytes, so 17 to 131072 sealed. One of another
+        // length is refused however genuine.
+        for len in [0, 131_057] {
+            bad_input(cm.seal_avatar(key.clone(), OWNER.into(), AVATAR.into(), vec![1; len]), &format!("{len} byte picture"));
+            let (nonce, ciphertext) = seal_bytes_aad(&unhex(&key), &vec![1; len], &avatar_image_aad(OWNER, AVATAR)).unwrap();
+            bad_input(open_picture(&cm, &key, OWNER, AVATAR, &nonce, &ciphertext), &format!("{len} byte picture"));
+        }
+        for len in [0, 15, 16] {
+            bad_input(open_picture(&cm, &key, OWNER, AVATAR, &sealed.nonce, &sealed.ciphertext[..len]), &format!("{len} byte ciphertext"));
+        }
+        for (len, sealed_len) in [(1, 17), (131_056, 131_072)] {
+            let sealed = seal_picture(&cm, &key, vec![1; len]);
+            assert_eq!(sealed.ciphertext.len(), sealed_len);
+            assert_eq!(open_picture(&cm, &key, OWNER, AVATAR, &sealed.nonce, &sealed.ciphertext).unwrap(), vec![1; len]);
+        }
+        // A key held that isn't 32 bytes seals and opens nothing.
+        for slot in [CIRCLE, PERSONAL_KEY_ID] {
+            cm.circle_keys.write().unwrap().get_mut(&CircleKey::of(slot)).unwrap().insert(1, Zeroizing::new(vec![9; 31]));
+        }
+        bad_key(wrap_for(&cm, CIRCLE, &key), "a 31 byte circle key");
+        bad_key(unwrap_for(&cm, CIRCLE, 1, OWNER, AVATAR, &shared.nonce, &shared.wrapped), "a 31 byte circle key");
+        bad_key(wrap_own(&cm, &key), "a 31 byte personal key");
+        bad_key(unwrap_own(&cm, OWNER, AVATAR, &own.nonce, &own.wrapped), "a 31 byte personal key");
+    }
+
+    #[test]
+    fn every_picture_key_and_every_nonce_is_new() {
+        let cm = CryptoManager::new();
+        hold(&cm, CIRCLE, 1, CIRCLE_KEY);
+        hold(&cm, PERSONAL_KEY_ID, 1, PERSONAL_KEY);
+        let keys: HashSet<String> = (0..64).map(|_| cm.generate_avatar_key()).collect();
+        assert_eq!(keys.len(), 64);
+        assert!(keys.iter().all(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))));
+        let key = hex::encode(AVATAR_KEY);
+        let nonces: HashSet<Vec<u8>> = (0..64)
+            .flat_map(|_| [seal_picture(&cm, &key, image()).nonce, wrap_for(&cm, CIRCLE, &key).unwrap().nonce, wrap_own(&cm, &key).unwrap().nonce])
+            .collect();
+        assert_eq!(nonces.len(), 192);
     }
 }

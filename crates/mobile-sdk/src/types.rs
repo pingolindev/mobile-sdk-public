@@ -102,6 +102,13 @@ pub struct Location {
     /// Battery level as percentage (0-100), provided by platform
     pub battery_level: Option<u8>,
     pub is_charging: Option<bool>,
+    /// `Some(true)` on a fix its sender moved to the center of one of its privacy zones. A reader
+    /// lets such a fix change no place state (no arrival, no departure), whatever the place's size.
+    /// `None` on every other fix, on rows from older senders, and on places. It is written only
+    /// once `ZONE_LOCKED_WRITE_ENABLED` (location_codec.rs) is on; until then encoding drops it.
+    #[uniffi(default = None)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_locked: Option<bool>,
 }
 
 /// A decrypted location plus whether the sender's per-circle USER pseudonym
@@ -164,6 +171,28 @@ pub struct KeyWrap {
     pub wrapped_key_nonce: String,
     /// Hex-encoded wrapped (encrypted) msg_key
     pub wrapped_key: String,
+}
+
+/// A profile picture sealed under its own key (`seal_avatar`). Both fields are
+/// what the server stores; neither is secret.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AvatarSealed {
+    /// 24 bytes, random
+    pub nonce: Vec<u8>,
+    /// The picture's ciphertext with its 16-byte tag
+    pub ciphertext: Vec<u8>,
+}
+
+/// A profile picture's key, wrapped for a circle's members or for its owner.
+/// Every field is what the server stores; none is secret.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AvatarKeyWrap {
+    /// The circle key version the wrap is under; 0 for the owner's wrap
+    pub key_version: i32,
+    /// 24 bytes, random
+    pub nonce: Vec<u8>,
+    /// The wrapped 32-byte key with its 16-byte tag: 48 bytes
+    pub wrapped: Vec<u8>,
 }
 
 /// Result of envelope encryption: one ciphertext + per-target key wraps.
@@ -528,6 +557,32 @@ pub struct StoredKeyData {
     /// emit empty `wrap_signature` strings.
     #[serde(default)]
     pub signing_private_key_b64: Option<String>,
+    /// The account's post-quantum root (base64, 32 bytes; docs
+    /// security/post-quantum.md, section 4), derived from the master key at
+    /// sign-in. `None` on installs predating it and on an app that does not
+    /// store it yet: that device gets it at its next sign-in.
+    #[serde(default)]
+    #[uniffi(default = None)]
+    pub pq_root_b64: Option<String>,
+}
+
+/// The body of `PUT /api/v1/auth/kem-key`: the account's X-Wing public key and
+/// its signature by the account's signing key, base64 (STANDARD) both.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct KemKeyPublication {
+    pub kem_public_key: String,
+    pub kem_key_signature: String,
+}
+
+/// The body of `PUT /api/v1/auth/mldsa-key` (post-quantum signatures, PQ-4):
+/// the account's ML-DSA-65 public key and the account statement's two
+/// signatures, by the account's signing key (Ed25519) and by the ML-DSA key,
+/// base64 (STANDARD) all three.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MlDsaKeyPublication {
+    pub mldsa_public_key: String,
+    pub pq_keys_signature: String,
+    pub pq_keys_mldsa_signature: String,
 }
 
 // SECURITY: Custom Debug impl to prevent private key and circle key leakage in logs/panics
@@ -538,6 +593,7 @@ impl std::fmt::Debug for StoredKeyData {
             .field("circle_keys_json", &"[REDACTED]")
             .field("pinned_keys_json", &if self.pinned_keys_json.is_some() { "<set>" } else { "<none>" })
             .field("signing_private_key_b64", &"[REDACTED]")
+            .field("pq_root_b64", &if self.pq_root_b64.is_some() { "[REDACTED]" } else { "<none>" })
             .finish()
     }
 }
@@ -562,6 +618,34 @@ pub struct PinRecord {
     pub last_verified_at: i64,
     /// Unix timestamp (seconds) of the last user-approved key change, if any.
     pub user_approved_change_at: Option<i64>,
+    /// Hex-encoded ML-DSA-65 public key (3904 chars / 1952 bytes), pinned beside the two
+    /// classical keys once the member's account statement verified under the pinned signing key
+    /// (post-quantum signatures, PQ-4; docs security/post-quantum.md 7a). None until then, and
+    /// again after an approved classical key change: the new identity's key is pinned from its
+    /// own statement. Absent in stores written before it, and dropped by builds that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub mldsa_pubkey_hex: Option<String>,
+    /// Hex-encoded X-Wing public key (2432 chars / 1216 bytes) that the same account statement
+    /// named, which both its halves vouch for (PQ-4, the account's key statements): pinned and
+    /// cleared with `mldsa_pubkey_hex`. A seal goes only to this key once it is pinned; the
+    /// member's KEM statement (Ed25519 alone) vouches for a key only while none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub kem_pubkey_hex: Option<String>,
+}
+
+/// What `pin_member_mldsa_key` did with a member's ML-DSA key (post-quantum signatures, PQ-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MlDsaPinState {
+    /// No ML-DSA key was pinned for the member: this one is, beside their classical keys.
+    NewPinning,
+    /// The key pinned for the member: nothing changes.
+    Matched,
+    /// Another key than the one pinned, under the same signing key: refused, and the pinned key
+    /// stays. It cannot be legitimate (the key derives from the account's root, which changes
+    /// only with the identity, and so with the classical keys).
+    Changed,
 }
 
 /// State returned by `pin_member_keys` describing the outcome.
@@ -628,6 +712,26 @@ pub enum PersonalKeyVerdict {
 /// server's PUBLISHED copy (see `check_published_personal_copy`). Only
 /// `CannotOpen` and `Unsigned` may lead to a republish or a signature,
 /// and never of a key taken on trust.
+/// Rule 5 for the personal copy (docs security/post-quantum.md 5c): what to send so that one of
+/// this account's own personal copies, the stored one or a retired one as served, loses its
+/// classical wrap (`POST /api/v1/users/me/self-key/seal-alone`, the copy named by its wrap's
+/// sha256). `Drop`: its seal opens to the key its wrap opens to and carries this account's own
+/// signature, so nothing goes with the request. `Seal`: it has no seal and its wrap carries this
+/// account's own signature, so the key was sealed here to this account's X-Wing key, opened again
+/// to check, and goes with the request. `Keep`: anything else (no root or signing key, a wrap
+/// that does not open with the current identity, a seal of another key or not ours, half a seal,
+/// a key this account never signed).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum PersonalCopySealAlonePlan {
+    Keep,
+    Drop,
+    Seal {
+        pq_wrap_hex: String,
+        pq_wrap_signature_hex: String,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PublishedCopyStatus {
     /// It opens to the key in use here and carries this account's valid
@@ -664,6 +768,17 @@ pub struct PublishablePersonalKey {
     pub wrap_signature: String,
     /// The account's pseudonym under exactly this key.
     pub user_pseudonym: String,
+    /// Post-quantum (slice 2): the same key sealed to this account's own X-Wing key under
+    /// `pingolin.personal_key_copy.xwing.v1`, and the account's signature over the seal (hex),
+    /// to publish beside the wrap as `pq_wrap` / `pq_wrap_signature`. None without the root.
+    #[uniffi(default = None)]
+    pub pq_wrap_hex: Option<String>,
+    #[uniffi(default = None)]
+    pub pq_wrap_signature_hex: Option<String>,
+    /// PQ-4 (docs security/post-quantum.md 7a): that signature's ML-DSA half, by the account's
+    /// ML-DSA key over the same digest, to publish as `pq_wrap_signature_mldsa`. None without one.
+    #[uniffi(default = None)]
+    pub pq_wrap_signature_mldsa_hex: Option<String>,
 }
 
 /// Result of a TOFU pin lookup for a circle member.
@@ -901,8 +1016,9 @@ mod tests {
                 // rather than printing them; hold that.
                 pinned_keys_json: Some("dddd-PINNED-KEY-CONTENTS-dddd".into()),
                 signing_private_key_b64: Some(SECRET_C.into()),
+                pq_root_b64: Some("eeee-PQ-ROOT-CONTENTS-eeee".into()),
             },
-            [SECRET_A, SECRET_B, SECRET_C, "dddd-PINNED-KEY-CONTENTS-dddd"]
+            [SECRET_A, SECRET_B, SECRET_C, "dddd-PINNED-KEY-CONTENTS-dddd", "eeee-PQ-ROOT-CONTENTS-eeee"]
         );
     }
 
