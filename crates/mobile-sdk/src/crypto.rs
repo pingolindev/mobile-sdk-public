@@ -16,7 +16,7 @@
 // along with Pingolin Mobile SDK. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::location_codec::{as_written, decode_location, encode_location};
-use crate::types::{AlertConditions, AlertEvaluationResult, AvatarKeyWrap, AvatarSealed, BoundLocation, CircleCreationData, DeletionPseudonym, EncryptedData, EnvelopeEncryptedLocation, KeyChainLinkData, KeyPair, KdfParams, KeyRotationBundle, KeyStorageCallback, KeyStoreLoad, KeyStoreStatus, KeyWrap, Location, MemberKeyBundle, OpenedLocation, OpenedText, MemberKeyRotationEntry, MobileError, PersonalKeyVerdict, PinRecord, PublishablePersonalKey, PersonalCopySealAlonePlan, PublishedCopyStatus, PinResult, PinState, PublishSessionKeyData, KemKeyPublication, MlDsaKeyPublication, MlDsaPinState, PseudonymPair, SessionEncryptedData, SignWrapParams, SigningKeyPair, StoredKeyData};
+use crate::types::{AlertConditions, AlertEvaluationResult, AvatarKeyWrap, AvatarSealed, BoundLocation, CircleCreationData, DeletionPseudonym, EncryptedData, EnvelopeEncryptedLocation, KeyChainLinkData, KeyPair, KdfParams, KeyRotationBundle, KeyStorageCallback, KeyStoreLoad, KeyStoreStatus, KeyWrap, Location, MemberKeyBundle, OpenedLocation, OpenedText, MemberKeyRotationEntry, MobileError, PersonalKeyVerdict, PinRecord, PublishablePersonalKey, PersonalCopySealAlonePlan, PublishedCopyStatus, PinResult, PinState, PublishSessionKeyData, KemKeyPublication, MlDsaKeyPublication, MlDsaPinState, PqOnlyKeep, PqOnlyKept, PseudonymPair, SessionEncryptedData, SignWrapParams, SigningKeyPair, StoredKeyData};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
@@ -261,12 +261,26 @@ fn personal_key_alias(circle_id: &str) -> Option<&'static str> {
 ///                       (an unauthenticated first contact): never signed here
 ///   `~prev:{circle_id}:{version}` a circle key that opened ONLY with an
 ///                       identity from before a password reset
+///   `~pqo:{user_id}:{signing_pubkey_hex}` an identity whose post-quantum-only
+///                       statement this device verified and kept: the record
+///                       holds the sharing, X-Wing and ML-DSA keys the statement
+///                       named, and when it was kept (`first_pinned_at`).
+///                       Add-only.
 const IDENTITY_PIN_PREFIX: &str = "*:";
+const PQ_ONLY_MARK_PREFIX: &str = "~pqo:";
 const UNCONFIRMED_ROTATION_PREFIX: &str = "~rot:";
 const TRUST_MARK_PREFIX: &str = "~trust:";
 const PERSONAL_ADOPTION_MARK: &str = "~adopted:personal";
 const CIRCLE_TRUST_MARK_PREFIX: &str = "~ctrust:";
 const VIA_PREVIOUS_MARK_PREFIX: &str = "~prev:";
+
+// Tests only: makes `CryptoManager::mldsa_half` give no half on this thread, as a signing
+// failure would, so the rules for a seal whose half was not made can be exercised.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MLDSA_HALF_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// At most one adoption of the server's personal key per this many seconds.
 const PERSONAL_ADOPTION_INTERVAL_SECS: i64 = 24 * 60 * 60;
 
@@ -696,6 +710,16 @@ fn split_persisted_pins(
                 }
                 _ => tracing::warn!("Ignoring a malformed unconfirmed-rotation marker for {}", circle_id),
             }
+        } else if key.starts_with(PQ_ONLY_MARK_PREFIX) {
+            // A kept post-quantum-only statement: held among the pins under its own
+            // key, exactly as stored, readable or not (an SDK from before it keeps it
+            // the same way, as a key that is no member pin). One that does not read
+            // is kept too: it answers `Unreadable`, never `None`, and is never
+            // written over.
+            if !pq_only_mark_reads(&key, &record) {
+                tracing::warn!("A kept post-quantum-only statement does not read: kept as stored; that identity cannot be told");
+            }
+            pins.insert(key, record);
         } else if pin_under_a_personal_slot(&key) {
             // A personal key slot has no members: a pin an older SDK kept under
             // one is dropped. No key is part of it.
@@ -771,6 +795,74 @@ fn join_persisted_pins(
 }
 
 /// A pin record carries two 32-byte keys as 64 hex chars each, and an ML-DSA key as 3904 or none.
+/// The key of the entry that keeps an identity's post-quantum-only statement: the account
+/// under its one spelling, and the signing key as 64 lower-case hex digits. None for a name
+/// that is not in that form: it names no entry rather than a second one.
+fn pq_only_mark_key(user_id: &str, signing_pubkey_hex: &str) -> Option<String> {
+    let user = canonical_id("user_id", user_id).ok()?;
+    let signing = signing_pubkey_hex.to_ascii_lowercase();
+    (signing.len() == 64 && signing.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("{PQ_ONLY_MARK_PREFIX}{user}:{signing}"))
+}
+
+/// What `CryptoManager::kept_kem_key` found for a member.
+enum KeptKem {
+    /// No statement of theirs is kept.
+    Nothing,
+    /// The X-Wing key their kept statement named, hex.
+    Key(String),
+    /// Something is kept and cannot be read: never "nothing".
+    Unreadable,
+}
+
+/// Whether a stored record is a kept statement that reads, for the entry `key`: all four keys
+/// there and whole, and the signing key the one the entry is named by.
+fn pq_only_mark_reads(key: &str, record: &PinRecord) -> bool {
+    pin_record_is_well_formed(record)
+        && record.mldsa_pubkey_hex.is_some()
+        && record.kem_pubkey_hex.is_some()
+        && key.rsplit_once(':').is_some_and(|(_, signing)| signing.eq_ignore_ascii_case(&record.signing_pubkey_hex))
+}
+
+/// A served statement's two signatures as a pair, or None when either is not whole.
+fn pq_only_signature(ed25519: &[u8], mldsa: Vec<u8>) -> Option<pingolin_crypto::pq_sig::HybridSignature> {
+    let ed25519: [u8; 64] = ed25519.try_into().ok()?;
+    (mldsa.len() == pingolin_crypto::pq_sig::MLDSA65_SIGNATURE_BYTES)
+        .then_some(pingolin_crypto::pq_sig::HybridSignature { ed25519, mldsa })
+}
+
+/// Whether `signature` is `user`'s post-quantum-only statement for Track, for the four keys
+/// in `identity` (pingolin-crypto `account_pq_only_verify`). False for anything that is not
+/// whole.
+fn pq_only_statement_verifies(user: &str, identity: &PinRecord, signature: &pingolin_crypto::pq_sig::HybridSignature) -> bool {
+    use pingolin_crypto::pq_sig::{account_pq_only_verify, MlDsaPublicKey, PqOnlyProduct};
+    let key32 = |h: &str| hex::decode(h).ok().and_then(|b| <[u8; 32]>::try_from(b).ok());
+    let (Ok(user), Some(sharing), Some(signing)) =
+        (uuid_to_16_bytes(user), key32(&identity.sharing_pubkey_hex), key32(&identity.signing_pubkey_hex))
+    else {
+        return false;
+    };
+    let kem = identity
+        .kem_pubkey_hex
+        .as_deref()
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| pingolin_crypto::pq::XWingPublicKey::from_slice(&b).ok());
+    let mldsa = identity
+        .mldsa_pubkey_hex
+        .as_deref()
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| MlDsaPublicKey::from_bytes(&b).ok());
+    let (Some(kem), Some(mldsa)) = (kem, mldsa) else { return false };
+    account_pq_only_verify(
+        PqOnlyProduct::Track,
+        &user,
+        &sharing,
+        &kem,
+        &mldsa,
+        &pingolin_crypto::keys::Ed25519PublicKey::from_bytes(signing),
+        signature,
+    )
+}
+
 fn pin_record_is_well_formed(record: &PinRecord) -> bool {
     let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
     is_hex(&record.sharing_pubkey_hex, 64)
@@ -832,9 +924,9 @@ struct CachedPasswordKey {
 pub struct CircleKeySeal {
     pub pq_wrap_hex: String,
     pub pq_wrap_signature_hex: String,
-    /// PQ-4 (docs security/post-quantum.md 7a): the signature's ML-DSA half, by this account's
-    /// ML-DSA key over the same digest, for the request's `pq_wrap_signature_mldsa`. None when
-    /// the key could not be derived.
+    /// The signature's ML-DSA half, by this account's ML-DSA key over the same digest, for
+    /// the request's `pq_wrap_signature_mldsa`. None when the key could not be
+    /// derived.
     #[uniffi(default = None)]
     pub pq_wrap_signature_mldsa_hex: Option<String>,
 }
@@ -1415,7 +1507,7 @@ impl CryptoManager {
     /// The pair is re-entrant and concurrency-safe via a depth
     /// counter (`persist_depth`): each `begin` increments the depth, and a nested
     /// or concurrent inner `begin` does NOT touch the owed-flush marker
-    /// (`persist_dirty`) — it will not wipe a flush already owed by an outer or
+    /// (`persist_dirty`); it will not wipe a flush already owed by an outer or
     /// overlapping window. Only the outermost `end` (the one that returns the depth
     /// to 0) performs the single coalesced flush. begin/end calls must be balanced.
     pub fn begin_bulk_key_import(&self) {
@@ -1498,10 +1590,10 @@ impl CryptoManager {
 
     /// Import a private key from base64
     /// Derive the account's post-quantum root from its master key (base64,
-    /// 32 bytes), hold it and store it with the other keys (docs
-    /// security/post-quantum.md, section 4). Call at sign-in, after the master
-    /// key opened and after `import_private_key` (installing another identity
-    /// drops the root).
+    /// 32 bytes), hold it and store it with the other keys.
+    /// Call at sign-in, after the master key opened and after
+    /// `import_private_key` (installing another identity drops
+    /// the root).
     pub fn import_pq_root_from_master_key(&self, master_key_base64: String) -> Result<(), MobileError> {
         let master = Zeroizing::new(
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, master_key_base64.trim())
@@ -1596,13 +1688,13 @@ impl CryptoManager {
     }
 
     /// The signed publication of the account's ML-DSA-65 key, the body of
-    /// `PUT /api/v1/auth/mldsa-key` (post-quantum signatures, PQ-4; docs
-    /// security/post-quantum.md 7a): the key, derived from the root, and the
-    /// account statement (user id, sharing key, X-Wing key, ML-DSA key) signed
-    /// by the signing key and by the ML-DSA key. Send it after the X-Wing key's
-    /// publication: the statement names that key, and the server answers 409
-    /// without it. Otherwise as [`Self::account_kem_key_publication`]: the
-    /// server keeps the first key, so every sign-in may send it.
+    /// `PUT /api/v1/auth/mldsa-key` (post-quantum signatures): the key, derived
+    /// from the root, and the account statement (user id, sharing key, X-Wing
+    /// key, ML-DSA key) signed by the signing key and by the ML-DSA key. Send it
+    /// after the X-Wing key's publication: the statement names that key, and
+    /// the server answers 409 without it. Otherwise as
+    /// [`Self::account_kem_key_publication`]: the server keeps the first key, so
+    /// every sign-in may send it.
     pub fn account_mldsa_key_publication(&self, user_id: String) -> Result<MlDsaKeyPublication, MobileError> {
         let user_id = uuid::Uuid::parse_str(user_id.trim())
             .map_err(|_| MobileError::InvalidInput("user_id is not a UUID".into()))?;
@@ -1644,7 +1736,7 @@ impl CryptoManager {
         })
     }
 
-    /// Post-quantum reader (PQ-2; docs security/post-quantum.md, section 6): what a Note share's
+    /// Post-quantum reader: what a Note share's
     /// X-Wing seal (`pq_wrapped_key` base64, `pq_wrap_signature` hex, served beside the classical
     /// sealed box) says about `content_key`, the key that box opened to. "same": it verifies under
     /// `signer_hex`, the sharer's PINNED signing key (the one the classical wrap verified under),
@@ -1653,8 +1745,8 @@ impl CryptoManager {
     /// no root here, or it does not verify or open; the classical box stays the source of truth.
     /// Note web's checkNoteShareXWingSeal, for the iOS shell's key bridge and the phones' readers.
     ///
-    /// PQ-4 (docs security/post-quantum.md 7a): `pq_wrap_signature_mldsa_hex` is the ML-DSA half of
-    /// the seal's signature (`pq_wrap_signature_mldsa`, hex) and `signer_mldsa_pubkey_hex` the
+    /// `pq_wrap_signature_mldsa_hex` is the ML-DSA half of the seal's signature
+    /// (`pq_wrap_signature_mldsa`, hex) and `signer_mldsa_pubkey_hex` the
     /// sharer's ML-DSA key as the app PINNED it beside their classical keys (never a served one).
     /// With both, the seal verifies only if both halves do over the same digest; with either
     /// missing, the Ed25519 half decides, as before.
@@ -1701,13 +1793,13 @@ impl CryptoManager {
         verdict.unwrap_or("aside").to_string()
     }
 
-    /// PQ-4 writer (docs security/post-quantum.md 7a): the ML-DSA half (hex, 3309 bytes) of a
+    /// Post-quantum signature writer: the ML-DSA half (hex, 3309 bytes) of a
     /// Note share seal's signature, for the request's `pq_wrap_signature_mldsa`: this account's
     /// ML-DSA-65 signature, by the key its root gives, over the same digest the Ed25519 half signs
     /// (`note_share_xwing_signature_digest` of the seal, `seal_base64`, made for the recipient's
     /// X-Wing key `recipient_kem_pubkey_hex`). The seal itself comes from note-collab-sdk's
     /// `seal_note_share_content_key`. None without the root, or on any malformed input: the
-    /// seal then goes with its Ed25519 half alone, as before PQ-4.
+    /// seal then goes with its Ed25519 half alone, as before.
     #[allow(clippy::too_many_arguments)]
     pub fn note_share_seal_mldsa_half(
         &self,
@@ -1730,13 +1822,13 @@ impl CryptoManager {
         Some(hex::encode(half))
     }
 
-    /// Seals alone (docs security/post-quantum.md 5b): the content key a Note share's X-Wing
+    /// Seals alone: the content key a Note share's X-Wing
     /// seal holds when the share carries no classical box, if the seal verifies under
     /// `signer_hex` (the sharer's PINNED signing key, as a box's signature must) and opens with
     /// this account's root, or, for a share sealed before an email reset, with an earlier
     /// identity's root restored here (`import_previous_identity_roots`), current root first.
     /// None for anything else: the app treats the share as one it cannot open yet. The seal
-    /// signature's ML-DSA half (PQ-4) is checked as in [`Self::check_note_share_seal`].
+    /// signature's ML-DSA half is checked as in [`Self::check_note_share_seal`].
     #[allow(clippy::too_many_arguments)]
     #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None, signer_mldsa_pubkey_hex = None))]
     pub fn open_note_share_seal(
@@ -1807,7 +1899,7 @@ impl CryptoManager {
     ///
     /// An email password reset replaces the account keypair. Every circle key was
     /// ECDH-wrapped to the OLD public key, and note's vault key is DERIVED from
-    /// that keypair — so after a reset a device holds a valid session and cannot
+    /// that keypair, so after a reset a device holds a valid session and cannot
     /// read a single thing it stored before. None of that data is lost; the key
     /// that opens it is simply gone until the user recovers it with their
     /// recovery key in the account portal.
@@ -1869,15 +1961,15 @@ impl CryptoManager {
 
     /// Vault keys for each recovered identity, base64, newest first.
     ///
-    /// note derives its vault key from the account keypair —
-    /// `BLAKE2b-256(private key, "pingolin-note-vault")` — so a password reset
+    /// note derives its vault key from the account keypair:
+    /// `BLAKE2b-256(private key, "pingolin-note-vault")`, so a password reset
     /// changes it and EVERY note stops opening at once. Each recovered identity
     /// yields the vault key of its era; a note client tries these only after the
     /// current vault key has failed.
     ///
     /// Returns keys rather than doing the decrypt here because note content is
     /// decrypted through several paths (sync, import, attachments) that already
-    /// take a vault key — this slots in beside them instead of duplicating each.
+    /// take a vault key; this slots in beside them instead of duplicating each.
     pub fn previous_vault_keys(&self) -> Vec<String> {
         use base64::Engine as _;
         let mut keys: Vec<String> = {
@@ -1906,11 +1998,11 @@ impl CryptoManager {
         keys
     }
 
-    /// Take in the post-quantum roots of identities recovered from before a
-    /// password reset (docs security/post-quantum.md 6, "Previous identities: an
-    /// earlier identity's root"). Pass, per identity, the blob from
-    /// `GET /api/v1/auth/previous-identities` `app_sealed_pq_root` exactly as
-    /// received. The account portal seals each one at the restore under
+    /// Take in the post-quantum roots of identities recovered from before
+    /// a password reset. Pass, per identity, the blob from
+    /// `GET /api/v1/auth/previous-identities` `app_sealed_pq_root`
+    /// exactly as received. The account portal seals each one at the
+    /// restore under
     ///
     /// ```text
     /// wrap = BLAKE3 derive_key("pingolin.account.previous_identity_wrap.v1", current root)
@@ -2133,7 +2225,7 @@ impl CryptoManager {
     }
 
     /// [`Self::personal_copy_superseded_by_reset`] for a published personal copy that is an
-    /// X-Wing seal alone (post-quantum, 5b): no personal key in use here, the seal does not open
+    /// X-Wing seal alone: no personal key in use here, the seal does not open
     /// with this device's root, and an earlier identity's root restored here opens it to a key
     /// held here retired (as `store_circle_key_with_seal` stored it). The app then mints a new
     /// personal key over it, as for a classical copy.
@@ -2217,17 +2309,19 @@ impl CryptoManager {
         )
     }
 
-    /// Post-quantum writer (PQ-3; docs security/post-quantum.md, section 6a): circle
-    /// `circle_id`'s key at `key_version` (the active one for a delivery, a rotation's new
-    /// one once prepared) sealed to a member's X-Wing key, with this account's signature over
-    /// the seal under `domain` + ".xwing" (`domain` is the classical wrap's: the rotation or
-    /// the member domain), to send beside the classical wrap as `pq_wrap`/`pq_wrap_signature`.
+    /// Post-quantum writer: circle `circle_id`'s key at `key_version` (the active one for a
+    /// delivery, a rotation's new one once prepared) sealed to a member's X-Wing key, with this
+    /// account's signature over the seal under `domain` + ".xwing" (`domain` is the classical
+    /// wrap's: the rotation or the member domain), to send beside the classical wrap as
+    /// `pq_wrap`/`pq_wrap_signature`.
     ///
     /// Only to a key the member published: their account statement over it must verify under
     /// `recipient_signing_pubkey_hex`, the signing key this device CONFIRMED for them, and name
     /// `recipient_sharing_pubkey_hex`, the sharing key it confirmed. A key the server alone
     /// vouches for is never sealed to. This account's own copy (recipient = sender) is sealed
-    /// to the key its root gives. Ok(None) when anything is missing or does not verify: the
+    /// to the key its root gives, and only as a pair (docs security/post-quantum.md, section 10):
+    /// should its ML-DSA half not be made there is no seal, because a reader takes an own-copy
+    /// seal only with its half. Ok(None) when anything is missing or does not verify: the
     /// classical wrap then goes alone, as before. A personal key slot is refused (an error):
     /// the personal key is never sealed to anyone.
     pub fn seal_circle_key_for_member(
@@ -2279,6 +2373,18 @@ impl CryptoManager {
                     return None;
                 }
             }
+            // Once their post-quantum-only statement is kept here, the X-Wing
+            // key it named is the only one this device seals to for that
+            // identity, whatever is pinned or served since. What is kept but
+            // cannot be read gets no seal.
+            match self.kept_kem_key(&circle_id, &recipient_user_id) {
+                KeptKem::Nothing => {}
+                KeptKem::Key(kept) if kept.eq_ignore_ascii_case(&hex::encode(kem.as_bytes())) => {}
+                KeptKem::Key(_) | KeptKem::Unreadable => {
+                    tracing::warn!("seal_circle_key_for_member: the member's X-Wing key is not the one their post-quantum-only statement named; no seal");
+                    return None;
+                }
+            }
             let signer = VerifyingKey::from_bytes(&signer).ok()?;
             let statement_signature: [u8; 64] = hex::decode(kem_statement_signature_hex?).ok()?.try_into().ok()?;
             let statement = account_kem_key_statement(&recipient, &sharing, &kem);
@@ -2294,10 +2400,15 @@ impl CryptoManager {
             let signing = self.signing_keypair.read().unwrap_or_else(|e| e.into_inner());
             signing.as_ref()?.sign(&digest)
         };
+        let half = root.as_ref().and_then(|root| Self::mldsa_half(root, &digest));
+        if sender == recipient && half.is_none() {
+            tracing::warn!("seal_circle_key_for_member: no ML-DSA half for this account's own copy; no seal");
+            return None;
+        }
         Some(CircleKeySeal {
             pq_wrap_hex: hex::encode(&seal),
             pq_wrap_signature_hex: hex::encode(signature.to_bytes()),
-            pq_wrap_signature_mldsa_hex: root.as_ref().and_then(|root| Self::mldsa_half(root, &digest)),
+            pq_wrap_signature_mldsa_hex: half,
         })
         })())
     }
@@ -2305,14 +2416,14 @@ impl CryptoManager {
     /// [`Self::store_circle_key`], with the same key sealed to this account's
     /// X-Wing key and the signer's signature over it, as GET /circles and GET
     /// /circles/keys serve them beside the classical wrap (`pq_wrap`,
-    /// `pq_wrap_signature`; post-quantum, docs security/post-quantum.md,
-    /// section 6a). With the account root held, the seal is checked under the
+    /// `pq_wrap_signature`).
+    /// With the account root held, the seal is checked under the
     /// signer the classical wrap verified under and must hold the same key:
     /// another key is a tampered row, refused (`SignatureInvalid`). A seal that
     /// does not verify or open is set aside: the classical wrap stays the
     /// source of truth for now. Without a seal this is `store_circle_key`.
     ///
-    /// `pq_wrap_signature_mldsa_hex` (post-quantum signatures, PQ-4): the ML-DSA half of the
+    /// `pq_wrap_signature_mldsa_hex` (post-quantum signatures): the ML-DSA half of the
     /// seal's signature, as served. When the signer's ML-DSA key is known here (ours for our
     /// own copy, else the one pinned for them, `pinned_mldsa_key`), the seal verifies only if
     /// both halves do; when none is known, the half is not checked.
@@ -2346,9 +2457,9 @@ impl CryptoManager {
         )
     }
 
-    /// [`Self::store_first_circle_key`] for a first key that comes as an X-Wing seal alone
-    /// (post-quantum, docs security/post-quantum.md 5b): refused unless the seal's signature
-    /// verifies under `confirmed_sender_signing_pubkey_hex`, the confirmed sender's PINNED signing
+    /// [`Self::store_first_circle_key`] for a first key that comes as an X-Wing seal alone:
+    /// refused unless the seal's signature verifies under
+    /// `confirmed_sender_signing_pubkey_hex`, the confirmed sender's PINNED signing
     /// key (ours for our own copy), it opens with this device's root, and, when
     /// `sealed_circle_name` is given, the key opens the circle's name. On any refusal nothing is
     /// stored and the app asks for a fresh copy. `pq_wrap_signature_mldsa_hex`: the seal
@@ -2422,9 +2533,9 @@ impl CryptoManager {
     /// `store_circle_key` takes an unauthenticated first key on trust; this
     /// refuses one unless
     ///   (1) the wrap carries a signature that verifies under
-    ///       `confirmed_sender_signing_pubkey_hex` — the confirmed sender's
+    ///       `confirmed_sender_signing_pubkey_hex` (the confirmed sender's
     ///       PINNED signing key (`pinned_signing_key`), or ours for our own
-    ///       wrap — and
+    ///       wrap) and
     ///   (2) when `sealed_circle_name` is given (the circle's name as sealed
     ///       under `key_version`), the key opens it: verify before adopting, so
     ///       a wrong key delivered first is never held.
@@ -2772,10 +2883,10 @@ impl CryptoManager {
     /// Whether the personal key in use here was taken on trust: such a key
     /// is never published or signed here, so skip republishing it.
     /// [`Self::check_personal_key_adoption`] for a published personal copy that is an X-Wing
-    /// seal alone (post-quantum, docs security/post-quantum.md 5b): the seal must be signed by
-    /// this account's own signing key and open with the root; every other check as for a wrap.
+    /// seal alone: the seal must be signed by this account's own signing key and open
+    /// with the root; every other check as for a wrap.
     ///
-    /// `pq_wrap_signature_mldsa_hex` (PQ-4): the seal signature's ML-DSA half, which must verify
+    /// `pq_wrap_signature_mldsa_hex`: the seal signature's ML-DSA half, which must verify
     /// under this account's own ML-DSA key when present.
     #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None))]
     pub fn check_personal_key_adoption_from_seal(
@@ -2797,8 +2908,8 @@ impl CryptoManager {
         )
     }
 
-    /// [`Self::adopt_personal_key`] for a published personal copy that is an X-Wing seal alone
-    /// (5b): stored only on `Adopt`, through the path every copy takes, retiring the key held.
+    /// [`Self::adopt_personal_key`] for a published personal copy that is an X-Wing seal alone:
+    /// stored only on `Adopt`, through the path every copy takes, retiring the key held.
     /// `pq_wrap_signature_mldsa_hex`: as in [`Self::check_personal_key_adoption_from_seal`].
     #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None))]
     pub fn adopt_personal_key_from_seal(
@@ -2850,8 +2961,8 @@ impl CryptoManager {
     }
 
     /// [`Self::check_published_personal_copy`] for a published personal copy that is an X-Wing
-    /// seal alone (5b): does it open with the root to the key in use here, signed by this account?
-    /// A seal signature's ML-DSA half (PQ-4) that does not verify under this account's own
+    /// seal alone: does it open with the root to the key in use here, signed by this account?
+    /// A seal signature's ML-DSA half that does not verify under this account's own
     /// ML-DSA key counts as no signature: the copy is republished.
     #[uniffi::method(default(pq_wrap_signature_mldsa_hex = None))]
     pub fn check_published_personal_copy_from_seal(
@@ -3039,13 +3150,13 @@ impl CryptoManager {
 
     /// Encrypt a location for a circle, binding the SENDER's per-circle
     /// USER pseudonym into the AEAD (AAD v3). Additive sibling of
-    /// `encrypt_location` — identical except the ciphertext seals under
+    /// `encrypt_location`, identical except the ciphertext seals under
     /// `location_aad_v3(sender_pseudonym)` instead of the v1 empty AAD, so a
     /// malicious server cannot serve this ciphertext under another member's
     /// pseudonym without failing the tag. Read back with `decrypt_location_bound`,
     /// which verifies the claimed pseudonym.
     ///
-    /// Clients pass `derive_user_pseudonym(circle_id, user_id)` — the sender's own
+    /// Clients pass `derive_user_pseudonym(circle_id, user_id)`: the sender's own
     /// user_id on encrypt, the user_id the reader resolves for attribution (from
     /// user_id / decrypted encrypted_user_id) on decrypt. A server relabel fails
     /// the AEAD tag. Attribution is by USER, not device: the device pseudonym is
@@ -3069,16 +3180,16 @@ impl CryptoManager {
     /// Decrypt a circle-key location and report whether the sender's
     /// per-circle USER pseudonym was cryptographically verified.
     ///
-    /// First tries the v3 sender-bound AAD with `claimed_pseudonym` — the
-    /// pseudonym the reader DERIVES for the user_id it resolves this row to —
+    /// First tries the v3 sender-bound AAD with `claimed_pseudonym` (the
+    /// pseudonym the reader DERIVES for the user_id it resolves this row to)
     /// across every held circle-key version. If the AEAD tag verifies, the server
     /// did NOT relabel it and `sender_verified = true`; the plaintext is then
     /// committed (a JSON error at that point is a real error, not a reason to
     /// retry under a weaker AAD). Otherwise falls back to the legacy unbound
     /// v2-then-v1 decrypt (`decrypt_location`) with `sender_verified = false`.
-    /// NEVER returns plaintext on total failure — the error propagates.
+    /// NEVER returns plaintext on total failure: the error propagates.
     ///
-    /// Clients pass `derive_user_pseudonym(circle_id, user_id)` — the sender's own
+    /// Clients pass `derive_user_pseudonym(circle_id, user_id)`: the sender's own
     /// user_id on encrypt, the user_id the reader resolves for attribution (from
     /// user_id / decrypted encrypted_user_id) on decrypt. A server relabel fails
     /// the AEAD tag.
@@ -3122,7 +3233,7 @@ impl CryptoManager {
     /// legacy unbound v2-then-v1 `decrypt_location` with `sender_verified = false`;
     /// total failure propagates (never surfaces plaintext).
     ///
-    /// `user_id` is the user this row is attributed to — the SAME id the sender's
+    /// `user_id` is the user this row is attributed to: the SAME id the sender's
     /// `derive_user_pseudonym` bound at encrypt time.
     pub fn decrypt_location_bound_for_user(
         &self,
@@ -3214,7 +3325,7 @@ impl CryptoManager {
 
     /// Decrypt arbitrary data with a circle key.
     ///
-    /// Tries each known circle-key version, newest first — trying only the ACTIVE
+    /// Tries each known circle-key version, newest first: trying only the ACTIVE
     /// version silently loses older data (e.g. the encrypted userId on a
     /// pre-rotation location, an older encrypted circle name). Any version stored
     /// on-device (native or derived via import_key_chain_link) is tried in turn;
@@ -3424,7 +3535,7 @@ impl CryptoManager {
     }
 
     /// Unwrap a place key. Tries each known circle-key version newest-
-    /// first, the same way decrypt_data does — pre-rotation places
+    /// first, the same way decrypt_data does, so pre-rotation places
     /// that were wrapped under an older key version still decrypt.
     /// Returns the place_key as a 64-char hex string.
     pub fn unwrap_place_key(
@@ -3525,7 +3636,7 @@ impl CryptoManager {
     /// AAD_V2_WRITE_ENABLED is set and the static v1 AAD_PLACE_FIELD
     /// otherwise; `decrypt_with_place_key_v2` reads
     /// both. Bind the field, not place_id (unassigned at create; the per-place
-    /// key already separates places — field confusion is the residual gap).
+    /// key already separates places; field confusion is the residual gap).
     pub fn encrypt_with_place_key_v2(
         &self,
         place_key_hex: String,
@@ -4096,13 +4207,13 @@ impl CryptoManager {
     }
 
     /// Sender-bound variant of `unwrap_and_decrypt_location_v2` (the envelope /
-    /// wrapped-msg-key path — the iOS client reads member locations exclusively
+    /// wrapped-msg-key path; the iOS client reads member locations exclusively
     /// through this path, and Android reads wrappedMsgKey rows through it). The msg_key
-    /// unwrap is UNCHANGED (try `msg_key_wrap_aad_v2(target_id)` then v1 empty — the
+    /// unwrap is UNCHANGED (try `msg_key_wrap_aad_v2(target_id)` then v1 empty; the
     /// wrap is target-bound, never pseudonym-bound); only the PAYLOAD AEAD carries
     /// the sender binding.
     ///
-    /// Payload decrypt order: v3 `location_aad_v3(claimed_pseudonym)` FIRST — a tag
+    /// Payload decrypt order: v3 `location_aad_v3(claimed_pseudonym)` FIRST: a tag
     /// match proves the server did NOT relabel this row, so `sender_verified = true`
     /// (a JSON error at that point is a real error, not a reason to retry a weaker
     /// AAD). Otherwise falls back to the legacy v2 (`location_aad_v2()`) then v1
@@ -4214,7 +4325,7 @@ impl CryptoManager {
     /// `sender_verified = false`. Total failure propagates (never surfaces
     /// plaintext).
     ///
-    /// `user_id` is the user this row is attributed to — the id the sender's
+    /// `user_id` is the user this row is attributed to: the id the sender's
     /// `derive_user_pseudonym` bound at encrypt time.
     pub fn unwrap_and_decrypt_location_bound_for_user(
         &self,
@@ -4747,7 +4858,7 @@ impl CryptoManager {
     /// `encrypt_location_with_session_key`) but seals under
     /// `location_aad_v3(sender_pseudonym)`. The returned `key_id`
     /// ("s:{uuid}" or "c:{version}") routes decryption; `key_id` is unchanged
-    /// from the unbound method — only the AAD differs. `sender_pseudonym` is the
+    /// from the unbound method; only the AAD differs. `sender_pseudonym` is the
     /// sender's own `derive_user_pseudonym(circle_id, user_id)`.
     pub fn encrypt_location_with_session_key_bound(
         &self,
@@ -4767,9 +4878,9 @@ impl CryptoManager {
     /// `key_id` ("s:{uuid}" session key or "c:{version}" circle-key fallback),
     /// tries the v3 sender-bound AAD with `claimed_pseudonym`
     /// (`sender_verified = true` on a tag match), then falls back to the legacy
-    /// empty-AAD (v1) decrypt under the SAME resolved key — matching how
+    /// empty-AAD (v1) decrypt under the SAME resolved key, matching how
     /// `decrypt_data_by_key_id` reads session-encrypted rows
-    /// (`sender_verified = false`). NEVER surfaces plaintext on total failure —
+    /// (`sender_verified = false`). NEVER surfaces plaintext on total failure:
     /// the error propagates. `claimed_pseudonym` is the reader's
     /// `derive_user_pseudonym(circle_id, user_id)` for the attributed user.
     #[deprecated(
@@ -4812,7 +4923,7 @@ impl CryptoManager {
     /// (v1) decrypt under the same resolved key with `sender_verified = false`;
     /// total failure propagates (never surfaces plaintext).
     ///
-    /// `user_id` is the user this row is attributed to — the id the sender's
+    /// `user_id` is the user this row is attributed to: the id the sender's
     /// `derive_user_pseudonym` bound at encrypt time.
     pub fn decrypt_location_with_session_key_bound_for_user(
         &self,
@@ -5268,7 +5379,7 @@ impl CryptoManager {
     /// Also signs the wrap context with our Ed25519 signing key (DOMAIN
     /// `pingolin.sig.v1.circle_member_wrap`). If no signing key is loaded
     /// (legacy install), `wrap_signature` is set to the empty string and a
-    /// warning is logged — this is the legacy grace path; recipients fall
+    /// warning is logged: this is the legacy grace path; recipients fall
     /// back to "unsigned" handling.
     ///
     /// `recipient_signing_pubkey_hex` is accepted as a parameter so callers can
@@ -6004,7 +6115,7 @@ impl CryptoManager {
     /// ⚠️ The Pingolin apps do not call this: each client evaluates place alerts
     /// with its own rules (`PlaceAlertRules` in the Track Android and iOS apps,
     /// and a TypeScript copy in the web client). Do not wire new rules in here
-    /// expecting the clients to pick them up — they will not.
+    /// expecting the clients to pick them up; they will not.
     ///
     /// This crate cannot reach the web client at all: there is no `wasm32`
     /// target and no `wasm-bindgen` (see `Cargo.toml`: `crate-type` is
@@ -6188,7 +6299,7 @@ impl CryptoManager {
     /// Sign a wrap context with our Ed25519 signing key, returning the 64-byte
     /// signature as a 128-char lowercase hex string.
     ///
-    /// Returns `MobileError::KeyNotFound` if no signing key is loaded — callers
+    /// Returns `MobileError::KeyNotFound` if no signing key is loaded; callers
     /// that want graceful degradation (e.g. wrap_circle_key_for_member_full
     /// on the legacy grace path) should catch this.
     pub fn sign_wrap(&self, params: SignWrapParams) -> Result<String, MobileError> {
@@ -6415,9 +6526,9 @@ impl CryptoManager {
         identity_reference(&pins, &identity, &user_id).map(|r| r.signing_pubkey_hex)
     }
 
-    /// Pin a member's ML-DSA key beside their classical keys (post-quantum signatures, PQ-4
-    /// step 3; docs security/post-quantum.md 7a), from their account statement as the server
-    /// passed it through (`member-public-keys` or `public-key` with `include_mldsa=1`).
+    /// Pin a member's ML-DSA key beside their classical keys (post-quantum signatures), from
+    /// their account statement as the server passed it through (`member-public-keys` or
+    /// `public-key` with `include_mldsa=1`).
     ///
     /// Taken only beside this circle's pin for the member, which must hold exactly the sharing
     /// and signing keys served (call `pin_member_keys` first; a key change waiting for approval
@@ -6516,8 +6627,8 @@ impl CryptoManager {
         Ok(state)
     }
 
-    /// Whether an account statement vouches for its ML-DSA key (post-quantum signatures, PQ-4;
-    /// docs security/post-quantum.md 7a): both signatures over pingolin-crypto's
+    /// Whether an account statement vouches for its ML-DSA key (post-quantum signatures):
+    /// both signatures over pingolin-crypto's
     /// `account_pq_keys_statement` verify, the Ed25519 one under `signing_pubkey_hex` (the key the
     /// caller PINNED for the account, never one the server just served) and the ML-DSA one under
     /// the key the statement names. For the pin stores kept outside the SDK (Note's apps), which
@@ -6575,6 +6686,130 @@ impl CryptoManager {
                     && r.signing_pubkey_hex.eq_ignore_ascii_case(&pin.signing_pubkey_hex)
             })
             .and_then(|r| r.mldsa_pubkey_hex.clone())
+    }
+
+    /// A member's post-quantum-only statement for Track (D8; docs security/post-quantum.md,
+    /// section 10d), verified and kept for good.
+    ///
+    /// An account can sign a one-way statement: keys for it travel only as seals that stand
+    /// alone, and its signatures count only as pairs. This takes the statement's two signatures
+    /// as the server passed them on (hex) and verifies them ONLY with the keys this device
+    /// pinned for the member in this circle, all four: the Ed25519 half under the pinned
+    /// signing key, the ML-DSA half under the pinned ML-DSA key, over the bytes that name the
+    /// pinned sharing and X-Wing keys. A statement that would verify only under keys a server
+    /// serves is nothing (`NotVerified`); without an ML-DSA and an X-Wing key pinned for the
+    /// member there is nothing to verify with (`NotPinned`: pin them first,
+    /// `pin_member_mldsa_key`).
+    ///
+    /// What is kept is the identity the statement names (account, signing key, sharing key,
+    /// X-Wing key, ML-DSA key), in an entry of its own beside the pins. It is written once:
+    /// nothing a server says later removes it, an approved key change leaves it naming the old
+    /// keys (so the new identity has made no statement), and an entry that does not read is
+    /// left as it is (`Unreadable`).
+    ///
+    /// Nothing acts on a kept statement yet (10f, step 4): this only keeps it.
+    pub fn keep_member_pq_only(
+        &self,
+        circle_id: String,
+        user_id: String,
+        pq_only_signature_hex: String,
+        pq_only_mldsa_signature_hex: String,
+    ) -> Result<PqOnlyKeep, MobileError> {
+        if names_a_personal_slot(&circle_id) {
+            return Err(MobileError::InvalidInput("a personal key slot is no circle: it has no members".to_string()));
+        }
+        let circle = strict_id("circle_id", &circle_id)?;
+        let user = strict_id("user_id", &user_id)?;
+        let Some(signature) = pq_only_signature(&hex::decode(&pq_only_signature_hex).unwrap_or_default(), hex::decode(&pq_only_mldsa_signature_hex).unwrap_or_default())
+        else {
+            return Ok(PqOnlyKeep::NotVerified);
+        };
+        // The four keys as pinned now: the classical pair of this circle's pin, and the
+        // post-quantum pair pinned beside it (or beside the person on the same classical keys).
+        let Some(pin) = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner()).get(&format!("{circle}:{user}")).cloned() else {
+            return Ok(PqOnlyKeep::NotPinned);
+        };
+        let (Some(mldsa_hex), Some(kem_hex)) = (
+            self.pinned_mldsa_key(circle.clone(), user.clone()),
+            self.pinned_kem_key_with(&circle, &user, &pin.signing_pubkey_hex),
+        ) else {
+            return Ok(PqOnlyKeep::NotPinned);
+        };
+        let identity = PinRecord {
+            sharing_pubkey_hex: pin.sharing_pubkey_hex.to_ascii_lowercase(),
+            signing_pubkey_hex: pin.signing_pubkey_hex.to_ascii_lowercase(),
+            first_pinned_at: current_unix_secs(),
+            last_verified_at: current_unix_secs(),
+            user_approved_change_at: None,
+            mldsa_pubkey_hex: Some(mldsa_hex.to_ascii_lowercase()),
+            kem_pubkey_hex: Some(kem_hex.to_ascii_lowercase()),
+        };
+        if !pq_only_statement_verifies(&user, &identity, &signature) {
+            return Ok(PqOnlyKeep::NotVerified);
+        }
+        // Kept only if the circle's pin still names the keys the statement was verified for.
+        self.keep_pq_only(&user, identity, |pins| {
+            pins.get(&format!("{circle}:{user}")).is_some_and(|now| {
+                now.sharing_pubkey_hex.eq_ignore_ascii_case(&pin.sharing_pubkey_hex)
+                    && now.signing_pubkey_hex.eq_ignore_ascii_case(&pin.signing_pubkey_hex)
+            })
+        })
+    }
+
+    /// What this device has kept about the member AS THEY ARE PINNED in this circle. `Kept`
+    /// only for the identity pinned now: after an approved key change the entry names the keys
+    /// before it, and the new identity has made no statement. An entry for the pinned signing
+    /// key that does not read, or that names another sharing key, cannot be told either way:
+    /// `Unreadable`, never `None`. So does a key store that cannot be read.
+    pub fn member_pq_only(&self, circle_id: String, user_id: String) -> PqOnlyKept {
+        let (Ok(key), Ok(user)) = (member_pin_key(&circle_id, &user_id), canonical_id("user_id", &user_id)) else {
+            return PqOnlyKept::None;
+        };
+        if self.store_unreadable() {
+            return PqOnlyKept::Unreadable;
+        }
+        let pins = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner());
+        let Some(pin) = pins.get(&key) else { return PqOnlyKept::None };
+        Self::pq_only_kept(&pins, &user, &pin.signing_pubkey_hex, &pin.sharing_pubkey_hex)
+    }
+
+    /// This account's OWN post-quantum-only statement for Track, as `/auth/me` serves it
+    /// (base64), verified under the keys this device holds itself (its signing and sharing
+    /// keys, and the X-Wing and ML-DSA keys its root gives) and kept like a member's.
+    /// `NotPinned` until those keys are all here. Nothing acts on it yet (10f, step 4).
+    pub fn keep_own_pq_only(
+        &self,
+        user_id: String,
+        signature_b64: String,
+        mldsa_signature_b64: String,
+    ) -> Result<PqOnlyKeep, MobileError> {
+        let user = strict_id("user_id", &user_id)?;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let Some(signature) = pq_only_signature(
+            &base64::Engine::decode(&b64, &signature_b64).unwrap_or_default(),
+            base64::Engine::decode(&b64, &mldsa_signature_b64).unwrap_or_default(),
+        ) else {
+            return Ok(PqOnlyKeep::NotVerified);
+        };
+        let Some(identity) = self.own_pq_identity() else { return Ok(PqOnlyKeep::NotPinned) };
+        if !pq_only_statement_verifies(&user, &identity, &signature) {
+            return Ok(PqOnlyKeep::NotVerified);
+        }
+        self.keep_pq_only(&user, identity, |_| true)
+    }
+
+    /// What this device has kept about its own account, for the signing key it holds.
+    /// `Unreadable` while it holds no signing key: "cannot say" is not "has made none".
+    pub fn own_pq_only(&self, user_id: String) -> PqOnlyKept {
+        let Ok(user) = canonical_id("user_id", &user_id) else { return PqOnlyKept::None };
+        let (Ok(signing), false) = (self.signing_public_key_hex(), self.store_unreadable()) else {
+            return PqOnlyKept::Unreadable;
+        };
+        let pins = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner());
+        match self.own_sharing_public_key() {
+            Some(sharing) => Self::pq_only_kept(&pins, &user, &signing, &hex::encode(sharing)),
+            None => PqOnlyKept::Unreadable,
+        }
     }
 
     /// Overwrite a TOFU pin after the user has confirmed via the safety-number
@@ -6661,7 +6896,7 @@ impl CryptoManager {
     ///
     /// `self_user_id` is taken as a parameter rather than read from the
     /// CryptoManager because the manager doesn't currently track the user's
-    /// own UUID — it lives in `SessionManager`. Callers should pass their own
+    /// own UUID; it lives in `SessionManager`. Callers should pass their own
     /// user_id verbatim.
     pub fn compute_safety_number(
         &self,
@@ -6895,6 +7130,7 @@ impl CryptoManager {
         // Two spellings of one member in the blob are one pin (a conflict reads
         // as changed until approved); an imported pin then replaces a held one.
         let (mut blob_pins, mut blob_identity) = (HashMap::new(), HashMap::new());
+        let mut blob_marks: Vec<(String, PinRecord)> = Vec::new();
         {
             let (pins, identity) = (&mut blob_pins, &mut blob_identity);
             for (key, record) in export.pins {
@@ -6908,6 +7144,17 @@ impl CryptoManager {
                 // and so is a pin under a personal key slot, which has no
                 // members.
                 if pin_under_a_personal_slot(&key) {
+                    continue;
+                }
+                // The one marker that IS imported: a kept post-quantum-only
+                // statement. It is what this device verified before the sign-out, it
+                // is one-way, and it only ever makes this device stricter, so a blob
+                // cannot loosen anything with one. Taken only where none is held
+                // (below): never over an entry already here.
+                if key.starts_with(PQ_ONLY_MARK_PREFIX) {
+                    if pq_only_mark_reads(&key, &record) {
+                        blob_marks.push((key, record));
+                    }
                     continue;
                 }
                 let key = key.split_once(':').and_then(|(c, u)| member_pin_key(c, u).ok());
@@ -6928,6 +7175,13 @@ impl CryptoManager {
             let mut identity = self.identity_pins.write().unwrap_or_else(|e| e.into_inner());
             pins.extend(blob_pins);
             identity.extend(blob_identity);
+            for (key, record) in blob_marks {
+                // Union: a kept statement comes back, and one held here stays as it is.
+                if let std::collections::hash_map::Entry::Vacant(slot) = pins.entry(key) {
+                    slot.insert(record);
+                    imported += 1;
+                }
+            }
         }
         if let Err(e) = self.persist_keys() {
             tracing::warn!("Failed to persist keys after import_member_pins: {}", e);
@@ -7720,6 +7974,38 @@ impl CryptoManager {
         Self::mldsa_half(&root, message)
     }
 
+    /// Whether this account is held to pairs on this device. It is once
+    /// its own post-quantum-only statement is kept here for the signing
+    /// key the device holds, and while the store cannot be read: "cannot
+    /// say" is not "has made none".
+    pub(crate) fn own_held_to_pairs(&self) -> bool {
+        if self.store_unreadable() {
+            return true;
+        }
+        let Ok(signing) = self.signing_public_key_hex() else { return false };
+        let named = format!(":{}", signing.to_ascii_lowercase());
+        let pins = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner());
+        pins.keys().any(|key| key.starts_with(PQ_ONLY_MARK_PREFIX) && key.ends_with(&named))
+    }
+
+    /// The ML-DSA half of this account's signature over `message` (`sign_with_mldsa_key`), for
+    /// a membership statement, a refresh record or a head. An account held to pairs signs those
+    /// as a pair or not at all: with no half to give, the refusal, so that nothing of it goes
+    /// out under the Ed25519 half alone.
+    pub(crate) fn pair_half(&self, message: &[u8]) -> Result<Option<String>, MobileError> {
+        let half = self.sign_with_mldsa_key(message);
+        if half.is_none() && self.own_held_to_pairs() {
+            return Err(Self::pair_not_made());
+        }
+        Ok(half)
+    }
+
+    /// The refusal of a signature an account held to pairs could not make as one.
+    pub(crate) fn pair_not_made() -> MobileError {
+        tracing::warn!("not signed: this account signs only as pairs, and the ML-DSA half could not be made");
+        MobileError::KeyNotFound("this account signs only as pairs, and the second signature could not be made".to_string())
+    }
+
     /// The ML-DSA key pinned for `(circle_id, user_id)` (`pinned_mldsa_key`), only while that
     /// pin's signing key is `signing_key_hex`: the ML-DSA key belongs to the identity of the Ed25519
     /// key a signature verified under. A signature that verified under another key (an earlier
@@ -7768,6 +8054,77 @@ impl CryptoManager {
     }
 
     /// This account's own ML-DSA public key, from its root; None without one.
+    /// This account's own four public keys, as a kept statement holds them: None without a
+    /// signing key, a sharing key or the root.
+    fn own_pq_identity(&self) -> Option<PinRecord> {
+        let signing = self.signing_public_key_hex().ok()?;
+        let sharing = self.own_sharing_public_key()?;
+        let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let mldsa = pingolin_crypto::pq_sig::derive_account_mldsa_secret(&root).public_key().ok()?;
+        Some(PinRecord {
+            sharing_pubkey_hex: hex::encode(sharing),
+            signing_pubkey_hex: signing.to_ascii_lowercase(),
+            first_pinned_at: current_unix_secs(),
+            last_verified_at: current_unix_secs(),
+            user_approved_change_at: None,
+            mldsa_pubkey_hex: Some(hex::encode(mldsa.as_bytes())),
+            kem_pubkey_hex: Some(hex::encode(kem.as_bytes())),
+        })
+    }
+
+    /// What is kept for the identity (`user`, `signing_hex`) whose sharing key is
+    /// `sharing_hex`, in `pins`.
+    fn pq_only_kept(pins: &HashMap<String, PinRecord>, user: &str, signing_hex: &str, sharing_hex: &str) -> PqOnlyKept {
+        let Some(key) = pq_only_mark_key(user, signing_hex) else { return PqOnlyKept::None };
+        match pins.get(&key) {
+            None => PqOnlyKept::None,
+            Some(kept) if pq_only_mark_reads(&key, kept) && kept.sharing_pubkey_hex.eq_ignore_ascii_case(sharing_hex) => PqOnlyKept::Kept,
+            Some(_) => PqOnlyKept::Unreadable,
+        }
+    }
+
+    /// Writes the entry for a statement that verified for `identity`, once. `still_pinned` is
+    /// asked under the store's lock, so the keys the statement was verified for are the ones
+    /// pinned when the entry is written. An entry already there stays, whatever is offered.
+    fn keep_pq_only(
+        &self,
+        user: &str,
+        identity: PinRecord,
+        still_pinned: impl FnOnce(&HashMap<String, PinRecord>) -> bool,
+    ) -> Result<PqOnlyKeep, MobileError> {
+        if self.store_unreadable() {
+            return Ok(PqOnlyKeep::Unreadable);
+        }
+        let Some(key) = pq_only_mark_key(user, &identity.signing_pubkey_hex) else {
+            return Ok(PqOnlyKeep::NotPinned);
+        };
+        if !pq_only_mark_reads(&key, &identity) {
+            return Ok(PqOnlyKeep::NotPinned);
+        }
+        {
+            let mut pins = self.pinned_keys.write().unwrap_or_else(|e| e.into_inner());
+            if !still_pinned(&pins) {
+                return Ok(PqOnlyKeep::NotPinned);
+            }
+            if let Some(held) = pins.get(&key) {
+                if !pq_only_mark_reads(&key, held) {
+                    return Ok(PqOnlyKeep::Unreadable);
+                }
+                let same = held.sharing_pubkey_hex.eq_ignore_ascii_case(&identity.sharing_pubkey_hex)
+                    && held.mldsa_pubkey_hex.as_deref().is_some_and(|k| Some(k.to_ascii_lowercase()) == identity.mldsa_pubkey_hex)
+                    && held.kem_pubkey_hex.as_deref().is_some_and(|k| Some(k.to_ascii_lowercase()) == identity.kem_pubkey_hex);
+                return Ok(if same { PqOnlyKeep::Already } else { PqOnlyKeep::Conflict });
+            }
+            pins.insert(key, identity);
+        }
+        if let Err(e) = self.persist_keys() {
+            // Kept for this run; the next pass that meets the statement keeps it again.
+            tracing::warn!("Failed to persist keys after keeping a post-quantum-only statement: {}", e);
+        }
+        Ok(PqOnlyKeep::Kept)
+    }
+
     pub(crate) fn own_mldsa_public_key(&self) -> Option<pingolin_crypto::pq_sig::MlDsaPublicKey> {
         let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
         pingolin_crypto::pq_sig::derive_account_mldsa_secret(&root).public_key().ok()
@@ -9936,6 +10293,252 @@ mod tests {
         let statement = account_pq_keys_statement(&uuid_to_16_bytes(user).unwrap(), &sharing, &kem, &mldsa);
         let pair = hybrid_sign(signing, &mldsa_secret, &statement).unwrap();
         (hex::encode(kem.as_bytes()), hex::encode(mldsa.as_bytes()), hex::encode(pair.ed25519), hex::encode(pair.mldsa))
+    }
+
+    /// An account's post-quantum-only statement for `product`, as `user`, over the keys `root`
+    /// gives and `sharing`, signed by `signing` and by the ML-DSA key: (Ed25519, ML-DSA) raw.
+    fn pq_only_statement_of(
+        product: pingolin_crypto::pq_sig::PqOnlyProduct,
+        user: &str,
+        sharing: [u8; 32],
+        root: [u8; 32],
+        signing: &pingolin_crypto::keys::Ed25519SecretKey,
+    ) -> (Vec<u8>, Vec<u8>) {
+        use pingolin_crypto::pq_sig::{account_pq_only_statement, derive_account_mldsa_secret, hybrid_sign};
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let mldsa_secret = derive_account_mldsa_secret(&root);
+        let statement =
+            account_pq_only_statement(product, &uuid_to_16_bytes(user).unwrap(), &sharing, &kem, &mldsa_secret.public_key().unwrap());
+        let pair = hybrid_sign(signing, &mldsa_secret, &statement).unwrap();
+        (pair.ed25519.to_vec(), pair.mldsa)
+    }
+
+    /// The account's own statement: verified under the keys this device holds itself, as
+    /// `/auth/me` serves it (base64), and kept under its own signing key. Without the root or a
+    /// signing key nothing is verified and nothing kept, and "cannot say" is not "has made none".
+    #[test]
+    fn the_accounts_own_post_quantum_only_statement_is_kept_under_the_keys_it_holds() {
+        use pingolin_crypto::pq_sig::PqOnlyProduct;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let me = "a0a0a0a0-0000-4000-8000-0000000000a0";
+        let root = [6u8; 32];
+        let cm = CryptoManager::new();
+        assert_eq!(cm.own_pq_only(me.into()), PqOnlyKept::Unreadable, "no signing key here: cannot say");
+        cm.generate_keypair();
+        cm.generate_signing_keypair();
+        let sharing = cm.own_sharing_public_key().unwrap();
+        let signing = pingolin_crypto::keys::Ed25519SecretKey::from_bytes(
+            cm.signing_keypair.read().unwrap().as_ref().unwrap().to_bytes(),
+        );
+        let served = |product, user: &str, sharing: [u8; 32], root: [u8; 32], signing: &pingolin_crypto::keys::Ed25519SecretKey| {
+            let (ed, ml) = pq_only_statement_of(product, user, sharing, root, signing);
+            (base64::Engine::encode(&b64, ed), base64::Engine::encode(&b64, ml))
+        };
+        let own = served(PqOnlyProduct::Track, me, sharing, root, &signing);
+        let keep = |s: &(String, String)| cm.keep_own_pq_only(me.into(), s.0.clone(), s.1.clone()).unwrap();
+
+        // No root yet: nothing to verify with.
+        assert_eq!(cm.own_pq_only(me.into()), PqOnlyKept::None);
+        assert_eq!(keep(&own), PqOnlyKeep::NotPinned);
+        cm.import_pq_root(base64::Engine::encode(&b64, root)).unwrap();
+
+        let (other_signing, _) = pingolin_crypto::asymmetric::generate_ed25519_keypair();
+        for (not_ours, why) in [
+            (served(PqOnlyProduct::Note, me, sharing, root, &signing), "Note's statement"),
+            (served(PqOnlyProduct::Track, "b1b1b1b1-0000-4000-8000-0000000000b1", sharing, root, &signing), "another account"),
+            (served(PqOnlyProduct::Track, me, sharing, [7u8; 32], &signing), "another root's keys"),
+            (served(PqOnlyProduct::Track, me, [1u8; 32], root, &signing), "another sharing key"),
+            (served(PqOnlyProduct::Track, me, sharing, root, &other_signing), "another signing key"),
+            ((own.0.clone(), String::new()), "the Ed25519 half alone"),
+            (("!!".into(), own.1.clone()), "not base64"),
+        ] {
+            assert_eq!(keep(&not_ours), PqOnlyKeep::NotVerified, "{why}");
+        }
+        assert_eq!(cm.own_pq_only(me.into()), PqOnlyKept::None);
+
+        assert_eq!(keep(&own), PqOnlyKeep::Kept);
+        assert_eq!(cm.own_pq_only(me.into()), PqOnlyKept::Kept);
+        assert_eq!(keep(&served(PqOnlyProduct::Track, me, sharing, root, &signing)), PqOnlyKeep::Already);
+        let entry = format!("~pqo:{me}:{}", cm.signing_public_key_hex().unwrap());
+        assert!(cm.pinned_keys.read().unwrap().contains_key(&entry));
+        // Kept for this account, not for a member of the same id spelled as one.
+        assert!(matches!(cm.keep_own_pq_only("not an id".into(), own.0.clone(), own.1.clone()), Err(MobileError::InvalidInput(_))));
+    }
+
+    /// A member's post-quantum-only statement is kept only after it verifies under the four keys
+    /// this device pinned for them; what is kept is that identity, beside the pins, written
+    /// once; it stays through an approved key change (naming the old keys), through a pin import
+    /// that replaces the pins, and through a sign-out's export and import; an entry that does
+    /// not read answers Unreadable, never None.
+    #[test]
+    fn a_members_post_quantum_only_statement_is_kept_once_it_verifies_under_their_pins() {
+        use pingolin_crypto::asymmetric::generate_ed25519_keypair;
+        use pingolin_crypto::pq_sig::PqOnlyProduct;
+        let me = "a0a0a0a0-0000-4000-8000-0000000000a0";
+        let user = "b1b1b1b1-0000-4000-8000-0000000000b1";
+        let circle = "c1c1c1c1-0000-4000-8000-0000000000c1";
+        let other_circle = "c2c2c2c2-0000-4000-8000-0000000000c2";
+        let (sharing, root) = ([0x66u8; 32], [9u8; 32]);
+        let (signing, signing_public) = generate_ed25519_keypair();
+        let (sharing_hex, signing_hex) = (hex::encode(sharing), hex::encode(signing_public.0));
+        let statement = |product, user: &str, sharing: [u8; 32], root: [u8; 32], signing: &pingolin_crypto::keys::Ed25519SecretKey| {
+            let (ed, ml) = pq_only_statement_of(product, user, sharing, root, signing);
+            (hex::encode(ed), hex::encode(ml))
+        };
+        let said = statement(PqOnlyProduct::Track, user, sharing, root, &signing);
+        let cm = CryptoManager::new();
+        let keep = |cm: &CryptoManager, circle: &str, s: &(String, String)| {
+            cm.keep_member_pq_only(circle.into(), user.into(), s.0.clone(), s.1.clone()).unwrap()
+        };
+        let pin_whole = |cm: &CryptoManager, circle: &str| {
+            cm.pin_member_keys(circle.into(), user.into(), sharing_hex.clone(), signing_hex.clone()).unwrap();
+            let (kem, mldsa, ed, ml) = member_statement(user, sharing, root, &signing);
+            cm.pin_member_mldsa_key(circle.into(), user.into(), sharing_hex.clone(), signing_hex.clone(), kem, mldsa, ed, ml).unwrap();
+        };
+
+        // Not pinned at all, then classical keys only: nothing to verify with, nothing kept.
+        assert_eq!(cm.member_pq_only(circle.into(), user.into()), PqOnlyKept::None);
+        assert_eq!(keep(&cm, circle, &said), PqOnlyKeep::NotPinned);
+        cm.pin_member_keys(circle.into(), user.into(), sharing_hex.clone(), signing_hex.clone()).unwrap();
+        assert_eq!(keep(&cm, circle, &said), PqOnlyKeep::NotPinned, "no ML-DSA key pinned yet");
+        pin_whole(&cm, circle);
+        assert_eq!(cm.member_pq_only(circle.into(), user.into()), PqOnlyKept::None);
+
+        // Not their statement for Track: another product, account, identity, or a spoilt half.
+        let (other_signing, _) = generate_ed25519_keypair();
+        let mut spoilt_ml = said.clone();
+        spoilt_ml.1.replace_range(20..22, if &said.1[20..22] == "00" { "01" } else { "00" });
+        let mut spoilt_ed = said.clone();
+        spoilt_ed.0.replace_range(20..22, if &said.0[20..22] == "00" { "01" } else { "00" });
+        let (kem_hex, mldsa_hex, key_ed, key_ml) = member_statement(user, sharing, root, &signing);
+        for (not_theirs, why) in [
+            (statement(PqOnlyProduct::Note, user, sharing, root, &signing), "Note's statement"),
+            (statement(PqOnlyProduct::Track, me, sharing, root, &signing), "signed as another account"),
+            (statement(PqOnlyProduct::Track, user, sharing, root, &other_signing), "another signing key"),
+            (statement(PqOnlyProduct::Track, user, sharing, [10u8; 32], &signing), "other post-quantum keys under the pinned signing key"),
+            (statement(PqOnlyProduct::Track, user, [0x67u8; 32], root, &signing), "another sharing key"),
+            (spoilt_ml, "ML-DSA half spoilt"),
+            (spoilt_ed, "Ed25519 half spoilt"),
+            ((said.0.clone(), String::new()), "the Ed25519 half alone"),
+            ((String::new(), said.1.clone()), "the ML-DSA half alone"),
+            (("zz".into(), said.1.clone()), "not hex"),
+            ((key_ed.clone(), key_ml.clone()), "the key statement's signatures"),
+        ] {
+            assert_eq!(keep(&cm, circle, &not_theirs), PqOnlyKeep::NotVerified, "{why}");
+        }
+        assert_eq!(cm.member_pq_only(circle.into(), user.into()), PqOnlyKept::None);
+        assert!(!cm.pinned_keys.read().unwrap().keys().any(|k| k.starts_with("~pqo:")));
+
+        // Theirs: kept, once, with the four keys.
+        assert_eq!(keep(&cm, circle, &said), PqOnlyKeep::Kept);
+        assert_eq!(cm.member_pq_only(circle.into(), user.into()), PqOnlyKept::Kept);
+        let entry = format!("~pqo:{user}:{signing_hex}");
+        {
+            let pins = cm.pinned_keys.read().unwrap();
+            let kept = pins.get(&entry).expect("an entry of its own");
+            assert_eq!((kept.sharing_pubkey_hex.as_str(), kept.signing_pubkey_hex.as_str()), (sharing_hex.as_str(), signing_hex.as_str()));
+            assert_eq!((kept.kem_pubkey_hex.as_deref(), kept.mldsa_pubkey_hex.as_deref()), (Some(kem_hex.as_str()), Some(mldsa_hex.as_str())));
+        }
+        // Served again (ML-DSA signatures differ each time): already kept.
+        assert_eq!(keep(&cm, circle, &statement(PqOnlyProduct::Track, user, sharing, root, &signing)), PqOnlyKeep::Already);
+        // A circle where they are not pinned says nothing; once pinned there on the same keys, it counts.
+        assert_eq!(cm.member_pq_only(other_circle.into(), user.into()), PqOnlyKept::None);
+        assert_eq!(keep(&cm, other_circle, &said), PqOnlyKeep::NotPinned);
+        cm.pin_member_keys(other_circle.into(), user.into(), sharing_hex.clone(), signing_hex.clone()).unwrap();
+        assert_eq!(cm.member_pq_only(other_circle.into(), user.into()), PqOnlyKept::Kept);
+
+        // The roster pass's bookkeeping leaves it alone: it is no member's pin.
+        cm.retain_member_pins(circle.into(), vec![me.into()]).unwrap();
+        assert!(cm.pinned_keys.read().unwrap().contains_key(&entry), "not retired with the circle's pins");
+        pin_whole(&cm, circle);
+        assert_eq!(cm.member_pq_only(circle.into(), user.into()), PqOnlyKept::Kept);
+
+        // A sign-out's export and import carry it, to a device that holds no pins and to one
+        // that already keeps it; and an import never writes over an entry held here.
+        let exported = cm.export_member_pins(me.into()).unwrap();
+        let fresh = CryptoManager::new();
+        fresh.import_member_pins(me.into(), exported.clone()).unwrap();
+        assert_eq!(fresh.member_pq_only(circle.into(), user.into()), PqOnlyKept::Kept);
+        let mut tampered: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        tampered["pins"][&entry]["mldsa_pubkey_hex"] = serde_json::json!("ab".repeat(1952));
+        cm.import_member_pins(me.into(), tampered.to_string()).unwrap();
+        assert_eq!(cm.pinned_keys.read().unwrap().get(&entry).unwrap().mldsa_pubkey_hex.as_deref(), Some(mldsa_hex.as_str()));
+        // An entry in a blob that does not read is not taken.
+        let mut broken: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        broken["pins"][&entry]["kem_pubkey_hex"] = serde_json::Value::Null;
+        let empty = CryptoManager::new();
+        empty.import_member_pins(me.into(), broken.to_string()).unwrap();
+        assert!(!empty.pinned_keys.read().unwrap().contains_key(&entry));
+
+        // An approved key change: the entry stays, naming the old keys; the new identity has
+        // made no statement, the old one's does not verify for it, and its own is kept beside.
+        let (new_signing, new_signing_public) = generate_ed25519_keypair();
+        let (new_sharing, new_root) = ([0x77u8; 32], [12u8; 32]);
+        let (new_sharing_hex, new_signing_hex) = (hex::encode(new_sharing), hex::encode(new_signing_public.0));
+        cm.approve_member_key_change(circle.into(), user.into(), new_sharing_hex.clone(), new_signing_hex.clone()).unwrap();
+        assert_eq!(cm.member_pq_only(circle.into(), user.into()), PqOnlyKept::None);
+        assert!(cm.pinned_keys.read().unwrap().contains_key(&entry), "nothing removes a kept entry");
+        let (kem, mldsa, ed, ml) = member_statement(user, new_sharing, new_root, &new_signing);
+        cm.pin_member_mldsa_key(circle.into(), user.into(), new_sharing_hex, new_signing_hex.clone(), kem, mldsa, ed, ml).unwrap();
+        assert_eq!(keep(&cm, circle, &said), PqOnlyKeep::NotVerified);
+        assert_eq!(keep(&cm, circle, &statement(PqOnlyProduct::Track, user, new_sharing, new_root, &new_signing)), PqOnlyKeep::Kept);
+        assert_eq!(cm.member_pq_only(circle.into(), user.into()), PqOnlyKept::Kept);
+        assert!(cm.pinned_keys.read().unwrap().contains_key(&format!("~pqo:{user}:{new_signing_hex}")));
+        // The other circle still pins the old identity, and still has it kept.
+        assert_eq!(cm.member_pq_only(other_circle.into(), user.into()), PqOnlyKept::Kept);
+    }
+
+    /// An entry that is there and does not read is Unreadable, never None, and a statement
+    /// served again does not write over it; a second set of keys for a kept identity is a
+    /// conflict and the first stays.
+    #[test]
+    fn a_kept_statement_that_does_not_read_is_never_none_and_never_written_over() {
+        use pingolin_crypto::asymmetric::generate_ed25519_keypair;
+        use pingolin_crypto::pq_sig::PqOnlyProduct;
+        let user = "b1b1b1b1-0000-4000-8000-0000000000b1";
+        let circle = "c1c1c1c1-0000-4000-8000-0000000000c1";
+        let (sharing, root) = ([0x66u8; 32], [9u8; 32]);
+        let (signing, signing_public) = generate_ed25519_keypair();
+        let (sharing_hex, signing_hex) = (hex::encode(sharing), hex::encode(signing_public.0));
+        let cm = CryptoManager::new();
+        cm.pin_member_keys(circle.into(), user.into(), sharing_hex.clone(), signing_hex.clone()).unwrap();
+        let (kem, mldsa, ed, ml) = member_statement(user, sharing, root, &signing);
+        cm.pin_member_mldsa_key(circle.into(), user.into(), sharing_hex.clone(), signing_hex.clone(), kem.clone(), mldsa.clone(), ed, ml).unwrap();
+        let (ed, ml) = pq_only_statement_of(PqOnlyProduct::Track, user, sharing, root, &signing);
+        let keep = || cm.keep_member_pq_only(circle.into(), user.into(), hex::encode(&ed), hex::encode(&ml)).unwrap();
+        let entry = format!("~pqo:{user}:{signing_hex}");
+        let record = |sharing: &str, kem: Option<&str>, mldsa: Option<&str>| PinRecord {
+            sharing_pubkey_hex: sharing.to_string(),
+            signing_pubkey_hex: signing_hex.clone(),
+            first_pinned_at: 5,
+            last_verified_at: 5,
+            user_approved_change_at: None,
+            mldsa_pubkey_hex: mldsa.map(str::to_string),
+            kem_pubkey_hex: kem.map(str::to_string),
+        };
+        for (stored, why) in [
+            (record(&sharing_hex, Some(&kem), None), "no ML-DSA key"),
+            (record(&sharing_hex, None, Some(&mldsa)), "no X-Wing key"),
+            (record("not hex", Some(&kem), Some(&mldsa)), "a sharing key that is no key"),
+            (record(&hex::encode([0x67u8; 32]), Some(&kem), Some(&mldsa)), "another sharing key than the one pinned"),
+        ] {
+            cm.pinned_keys.write().unwrap().insert(entry.clone(), stored.clone());
+            assert_eq!(cm.member_pq_only(circle.into(), user.into()), PqOnlyKept::Unreadable, "{why}");
+            let outcome = keep();
+            assert!(matches!(outcome, PqOnlyKeep::Unreadable | PqOnlyKeep::Conflict), "{why}: {outcome:?}");
+            let held = cm.pinned_keys.read().unwrap().get(&entry).cloned().unwrap();
+            assert_eq!(serde_json::to_string(&held).unwrap(), serde_json::to_string(&stored).unwrap(), "{why}: left as it was");
+        }
+        // Other post-quantum keys kept for the same account and signing key: the first stays.
+        let other_mldsa = "cd".repeat(1952);
+        cm.pinned_keys.write().unwrap().insert(entry.clone(), record(&sharing_hex, Some(&kem), Some(&other_mldsa)));
+        assert_eq!(keep(), PqOnlyKeep::Conflict);
+        assert_eq!(cm.pinned_keys.read().unwrap().get(&entry).unwrap().mldsa_pubkey_hex.as_deref(), Some(other_mldsa.as_str()));
+        // A name that is not in its one form names no entry.
+        assert_eq!(pq_only_mark_key(user, &signing_hex).as_deref(), Some(entry.as_str()));
+        assert_eq!(pq_only_mark_key(&user.to_ascii_uppercase(), &signing_hex.to_ascii_uppercase()).as_deref(), Some(entry.as_str()));
+        assert_eq!(pq_only_mark_key(user, "abcd"), None);
+        assert_eq!(pq_only_mark_key("not an id", &signing_hex), None);
     }
 
     /// An ML-DSA key is pinned only beside this circle's matching classical pin, and
@@ -12921,9 +13524,67 @@ mod tests {
         assert_eq!(a.pinned_kem_key_with(WRAP_CIRCLE, WRAP_B_UID, &b_signing_hex), Some(hex::encode(b_kem.as_bytes())));
     }
 
-    /// ML-DSA writers: a sender that holds its root seals with the signature's ML-DSA half, by the
+    /// Seal writers: a sender that holds its root seals with the signature's ML-DSA half, by the
     /// key its root gives, over the digest its Ed25519 half signs; a reader that pinned that key
-    /// takes the pair. Without the root the seal goes with its Ed25519 half alone.
+    /// takes the pair. Without the root the seal goes with its Ed25519 half alone. An own-copy
+    /// seal goes only as a pair. Should the ML-DSA half not be made, this account's own copy of
+    /// a circle key and its personal copy go unsealed (the classical copy alone, as before
+    /// seals), while a member's seal keeps its Ed25519 half alone.
+    #[test]
+    fn an_own_copy_is_sealed_only_as_a_pair() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (a, _, _) = make_signer_with_circle(WRAP_CIRCLE, [7u8; 32].to_vec());
+        a.import_pq_root(base64::Engine::encode(&b64, [5u8; 32])).unwrap();
+        let (b, b_pub) = make_recipient();
+        b.generate_signing_keypair();
+        let b_sharing: [u8; 32] = base64::Engine::decode(&b64, &b_pub).unwrap().try_into().unwrap();
+        let b_signing = b.signing_keypair.read().unwrap().as_ref().unwrap().clone();
+        let b_kem = pingolin_crypto::pq::derive_account_xwing_secret(&[9u8; 32]).public_key();
+        let statement = hex::encode(
+            b_signing
+                .sign(&pingolin_crypto::pq::account_kem_key_statement(&uuid_to_16_bytes(WRAP_B_UID).unwrap(), &b_sharing, &b_kem))
+                .to_bytes(),
+        );
+        let own = || {
+            a.seal_circle_key_for_member(
+                WRAP_CIRCLE.to_string(), 1, WRAP_A_UID.to_string(), WRAP_A_UID.to_string(),
+                "pingolin.sig.v1.rotation_member_wrap".to_string(), None, None, None, None,
+            )
+            .unwrap()
+        };
+        let member = || {
+            a.seal_circle_key_for_member(
+                WRAP_CIRCLE.to_string(), 1, WRAP_A_UID.to_string(), WRAP_B_UID.to_string(),
+                "pingolin.sig.v1.rotation_member_wrap".to_string(),
+                Some(hex::encode(b_sharing)), Some(hex::encode(b_signing.verifying_key().as_bytes())),
+                Some(hex::encode(b_kem.as_bytes())), Some(statement.clone()),
+            )
+            .unwrap()
+        };
+        // The personal copy, of a personal key this device holds.
+        let creation = a.prepare_circle_creation().unwrap();
+        a.finalize_circle_creation(creation.temp_circle_id, PERSONAL_KEY_ID.into()).unwrap();
+        let personal = || a.publishable_personal_key(PERSONAL_KEY_ID.into(), WRAP_A_UID.into()).unwrap();
+
+        // With its half: both copies of the circle key and the personal copy are pairs.
+        let half_len = |seal: Option<CircleKeySeal>| seal.and_then(|s| s.pq_wrap_signature_mldsa_hex).map(|h| h.len());
+        assert_eq!(half_len(own()), Some(6618), "our own copy, sealed as a pair");
+        assert_eq!(half_len(member()), Some(6618), "the member's copy, sealed as a pair");
+        let copy = personal();
+        assert!(copy.pq_wrap_hex.is_some() && copy.pq_wrap_signature_hex.is_some());
+        assert_eq!(copy.pq_wrap_signature_mldsa_hex.map(|h: String| h.len()), Some(6618));
+
+        // Without: no seal of our own copies at all; the member's goes with its Ed25519 half.
+        MLDSA_HALF_FAILS.with(|fails| fails.set(true));
+        assert!(own().is_none(), "our own copy is not sealed without its half");
+        let sealed = member().expect("a member's seal still goes");
+        assert_eq!(sealed.pq_wrap_signature_mldsa_hex, None);
+        let copy = personal();
+        assert!(!copy.encrypted_key.ciphertext.is_empty(), "the classical copy goes as before");
+        assert_eq!((copy.pq_wrap_hex, copy.pq_wrap_signature_hex, copy.pq_wrap_signature_mldsa_hex), (None, None, None));
+        MLDSA_HALF_FAILS.with(|fails| fails.set(false));
+    }
+
     #[test]
     fn a_member_seal_from_a_sender_with_its_root_comes_as_a_pair() {
         use pingolin_crypto::pq_wrap::{xwing_wrap_signature_digest, DOMAIN_ROTATION_MEMBER_WRAP_XWING};
@@ -13434,6 +14095,388 @@ mod tests {
                 WRAP_B_UID.to_string(), None, None, None, None, None),
             Err(MobileError::InvalidInput(_))
         ));
+    }
+
+    /// An account held to pairs (its own post-quantum-only statement is kept on the device)
+    /// signs a membership statement, a refresh record and a head as a pair or not at all.
+    /// With no ML-DSA half to give, each is refused and nothing of it is taken: no circle
+    /// from a genesis, no new key from a rotation. An account that is not held signs them
+    /// with its Ed25519 half as before.
+    #[test]
+    fn an_account_held_to_pairs_signs_statements_records_and_heads_as_pairs_or_not_at_all() {
+        use crate::refresh::{CircleRole, PlannedEntry, RecordMember, RecordMemberState, RefreshRecordKind};
+        use pingolin_crypto::pq_sig::PqOnlyProduct;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let me = "a0a0a0a0-0000-4000-8000-0000000000a0";
+        let root = [6u8; 32];
+        // A device of the account with its root; `held`: its own statement for Track is kept.
+        let device = |held: bool| {
+            let cm = CryptoManager::new();
+            cm.generate_keypair();
+            cm.generate_signing_keypair();
+            cm.import_pq_root(base64::Engine::encode(&b64, root)).unwrap();
+            assert!(!cm.own_held_to_pairs());
+            if held {
+                let sharing = cm.own_sharing_public_key().unwrap();
+                let signing = pingolin_crypto::keys::Ed25519SecretKey::from_bytes(
+                    cm.signing_keypair.read().unwrap().as_ref().unwrap().to_bytes(),
+                );
+                let (ed, ml) = pq_only_statement_of(PqOnlyProduct::Track, me, sharing, root, &signing);
+                let kept = cm.keep_own_pq_only(me.into(), base64::Engine::encode(&b64, ed), base64::Engine::encode(&b64, ml)).unwrap();
+                assert_eq!(kept, PqOnlyKeep::Kept);
+            }
+            assert_eq!(cm.own_held_to_pairs(), held);
+            cm
+        };
+        let new_circle = || uuid::Uuid::new_v4().to_string();
+        let invite = |cm: &CryptoManager, circle: &str| {
+            cm.sign_invitation_to_account(
+                circle.into(), me.into(), "b1b1b1b1-0000-4000-8000-0000000000b1".into(), hex::encode([0x21u8; 32]), hex::encode([0x22u8; 32]),
+            )
+        };
+        let rotate = |cm: &CryptoManager, circle: &str| {
+            let own = RecordMember {
+                user_id: me.into(),
+                sharing_public_key_hex: Some(hex::encode(cm.own_sharing_public_key().unwrap())),
+                signing_public_key_hex: Some(cm.signing_public_key_hex().unwrap()),
+                confirmed: true,
+                listed: true,
+                listed_role: Some(CircleRole::Owner),
+                statements: Vec::new(),
+                person_confirmed_keys: false,
+                server_says_keyless: false,
+            };
+            cm.prepare_recorded_rotation(
+                circle.into(),
+                me.into(),
+                RefreshRecordKind::Rotation,
+                vec![PlannedEntry { user_id: me.into(), state: RecordMemberState::Included, role: None }],
+                vec![own],
+                true,
+                "n".into(),
+            )
+        };
+        let refused = |e: MobileError| matches!(e, MobileError::KeyNotFound(ref why) if why.contains("only as pairs"));
+
+        for held in [true, false] {
+            // With its half: all four are pairs, held or not.
+            let cm = device(held);
+            let circle = new_circle();
+            let created = cm.prepare_recorded_circle_creation(me.into(), circle.clone()).unwrap();
+            assert!(created.genesis.signature_mldsa_hex.is_some(), "held {held}: a paired genesis");
+            assert!(cm.sign_circle_head(circle.clone(), me.into()).unwrap().signature_mldsa_hex.is_some(), "held {held}: a paired head");
+            assert!(invite(&cm, &circle).unwrap().signature_mldsa_hex.is_some(), "held {held}: a paired statement");
+            let rotation = rotate(&cm, &circle).unwrap();
+            assert_eq!(rotation.rotation.new_key_version, 2);
+            assert!(rotation.refresh_record.signature_mldsa_hex.is_some(), "held {held}: a paired record");
+        }
+
+        // Without it. Not held: each goes with its Ed25519 half alone, as before.
+        let cm = device(false);
+        let circle = new_circle();
+        MLDSA_HALF_FAILS.with(|fails| fails.set(true));
+        let created = cm.prepare_recorded_circle_creation(me.into(), circle.clone()).unwrap();
+        assert!(created.genesis.signature_mldsa_hex.is_none());
+        assert!(cm.sign_circle_head(circle.clone(), me.into()).unwrap().signature_mldsa_hex.is_none());
+        assert!(invite(&cm, &circle).unwrap().signature_mldsa_hex.is_none());
+        let rotation = rotate(&cm, &circle).unwrap();
+        assert!(rotation.refresh_record.signature_mldsa_hex.is_none());
+        MLDSA_HALF_FAILS.with(|fails| fails.set(false));
+
+        // Held: a circle made while the half could be given, then nothing more is signed for it.
+        let cm = device(true);
+        let circle = new_circle();
+        cm.prepare_recorded_circle_creation(me.into(), circle.clone()).unwrap();
+        MLDSA_HALF_FAILS.with(|fails| fails.set(true));
+        assert!(refused(cm.sign_circle_head(circle.clone(), me.into()).unwrap_err()), "no head with one half");
+        assert!(refused(invite(&cm, &circle).unwrap_err()), "no statement with one half");
+        assert!(refused(rotate(&cm, &circle).unwrap_err()), "no record with one half");
+        assert_eq!(cm.get_active_version(circle.clone()).unwrap(), 1, "and the key it made is not taken");
+        assert!(cm.get_circle_key_version(&circle, 2).is_err());
+        // A genesis: refused, and the circle is not known here afterwards.
+        let unmade = new_circle();
+        assert!(refused(cm.prepare_recorded_circle_creation(me.into(), unmade.clone()).unwrap_err()), "no genesis with one half");
+        assert!(!cm.has_circle_key(unmade.clone()));
+        MLDSA_HALF_FAILS.with(|fails| fails.set(false));
+        // The half back: the same device signs again, and the refused id is free to use.
+        assert!(cm.sign_circle_head(circle.clone(), me.into()).unwrap().signature_mldsa_hex.is_some());
+        assert_eq!(rotate(&cm, &circle).unwrap().rotation.new_key_version, 2);
+        assert!(cm.prepare_recorded_circle_creation(me.into(), unmade).unwrap().genesis.signature_mldsa_hex.is_some());
+
+        // While the store cannot be read, "cannot say" counts as held.
+        let cm = device(false);
+        cm.load_state.store(LOAD_FAILED, Ordering::Release);
+        assert!(cm.own_held_to_pairs());
+        MLDSA_HALF_FAILS.with(|fails| fails.set(true));
+        assert!(refused(cm.pair_half(b"anything").unwrap_err()));
+        MLDSA_HALF_FAILS.with(|fails| fails.set(false));
+        assert!(cm.pair_half(b"anything").unwrap().is_some());
+    }
+
+    /// Once a member's post-quantum-only statement is kept, a writer seals to them only under the
+    /// X-Wing key the statement named, whatever is pinned or served since.
+    #[test]
+    fn a_seal_to_a_member_whose_statement_is_kept_goes_only_to_the_kept_xwing_key() {
+        use pingolin_crypto::asymmetric::generate_ed25519_keypair;
+        use pingolin_crypto::pq_sig::PqOnlyProduct;
+        let (a, _, _) = make_signer_with_circle(WRAP_CIRCLE, [7u8; 32].to_vec());
+        let b64 = base64::engine::general_purpose::STANDARD;
+        a.import_pq_root(base64::Engine::encode(&b64, [5u8; 32])).unwrap();
+        // B, as A sees them: keys, a root, the account statement that pins all four.
+        let (b_sharing, b_root) = ([0x66u8; 32], [9u8; 32]);
+        let (b_signing, b_signing_public) = generate_ed25519_keypair();
+        let (b_sharing_hex, b_signing_hex) = (hex::encode(b_sharing), hex::encode(b_signing_public.0));
+        a.pin_member_keys(WRAP_CIRCLE.into(), WRAP_B_UID.into(), b_sharing_hex.clone(), b_signing_hex.clone()).unwrap();
+        let (kem_hex, mldsa_hex, ed, ml) = member_statement(WRAP_B_UID, b_sharing, b_root, &b_signing);
+        a.pin_member_mldsa_key(WRAP_CIRCLE.into(), WRAP_B_UID.into(), b_sharing_hex.clone(), b_signing_hex.clone(), kem_hex.clone(), mldsa_hex, ed, ml)
+            .unwrap();
+        // B's KEM statement over a given X-Wing key, under B's Ed25519 key (what auth lists).
+        let listed = |kem_root: [u8; 32]| {
+            let kem = pingolin_crypto::pq::derive_account_xwing_secret(&kem_root).public_key();
+            let statement = pingolin_crypto::pq::account_kem_key_statement(&uuid_to_16_bytes(WRAP_B_UID).unwrap(), &b_sharing, &kem);
+            let signature = pingolin_crypto::asymmetric::sign(&b_signing, &statement);
+            (hex::encode(kem.as_bytes()), hex::encode(signature.0))
+        };
+        let seal_to = |(kem, signature): (String, String)| {
+            a.seal_circle_key_for_member(
+                WRAP_CIRCLE.into(), 1, WRAP_A_UID.into(), WRAP_B_UID.into(), "pingolin.sig.v1.circle_member_wrap".into(),
+                Some(b_sharing_hex.clone()), Some(b_signing_hex.clone()), Some(kem), Some(signature),
+            )
+            .unwrap()
+        };
+        assert!(seal_to(listed(b_root)).is_some(), "the key their statements name");
+
+        let (said_ed, said_ml) = pq_only_statement_of(PqOnlyProduct::Track, WRAP_B_UID, b_sharing, b_root, &b_signing);
+        assert_eq!(
+            a.keep_member_pq_only(WRAP_CIRCLE.into(), WRAP_B_UID.into(), hex::encode(said_ed), hex::encode(said_ml)).unwrap(),
+            PqOnlyKeep::Kept
+        );
+        assert!(seal_to(listed(b_root)).is_some(), "kept: the key the statement named");
+        // The pin loses its post-quantum keys (a build that drops fields it does not know): a
+        // member with nothing kept would then be sealed to whatever X-Wing key their Ed25519 key
+        // signs for. This one is not.
+        {
+            let mut pins = a.pinned_keys.write().unwrap();
+            let pin = pins.get_mut(&member_pin_key(WRAP_CIRCLE, WRAP_B_UID).unwrap()).unwrap();
+            pin.mldsa_pubkey_hex = None;
+            pin.kem_pubkey_hex = None;
+        }
+        assert!(seal_to(listed([10u8; 32])).is_none(), "another X-Wing key under the same Ed25519 key");
+        assert!(seal_to(listed(b_root)).is_some());
+        // An entry that does not read gets no seal at all.
+        {
+            let mut pins = a.pinned_keys.write().unwrap();
+            let mark = pq_only_mark_key(WRAP_B_UID, &b_signing_hex).unwrap();
+            pins.get_mut(&mark).unwrap().kem_pubkey_hex = None;
+        }
+        assert_eq!(a.member_pq_only(WRAP_CIRCLE.into(), WRAP_B_UID.into()), PqOnlyKept::Unreadable);
+        assert!(seal_to(listed(b_root)).is_none());
+    }
+
+    /// A copy of a key from a member whose post-quantum-only statement this device has kept
+    /// counts only as a seal signed by both halves, the ML-DSA half under the key kept with
+    /// the statement. Their classical wrap is not taken for a key the device does not hold
+    /// yet, alone or beside a seal with one half; a version it already holds with the same
+    /// bytes is the re-import it always was.
+    #[test]
+    fn a_copy_from_a_member_whose_statement_is_kept_counts_only_as_a_paired_seal() {
+        use pingolin_crypto::pq_sig::PqOnlyProduct;
+        use pingolin_crypto::pq_wrap::{
+            seal_circle_key, xwing_wrap_signature_digest, CIRCLE_KEY_WRAP_XWING_CONTEXT,
+            DOMAIN_ROTATION_MEMBER_WRAP_XWING,
+        };
+        let circle_key = [7u8; 32];
+        let (a, a_sharing_hex, a_signing_hex) = make_signer_with_circle(WRAP_CIRCLE, circle_key.to_vec());
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let a_root = [5u8; 32];
+        a.import_pq_root(base64::Engine::encode(&b64, a_root)).unwrap();
+        let publication = a.account_mldsa_key_publication(WRAP_A_UID.to_string()).unwrap();
+        let kem_publication = a.account_kem_key_publication(WRAP_A_UID.to_string()).unwrap();
+        let hex_of = |s: &str| hex::encode(base64::Engine::decode(&b64, s).unwrap());
+        // A's post-quantum-only statement for Track, signed with A's own two keys.
+        let a_secret =
+            pingolin_crypto::keys::Ed25519SecretKey::from_bytes(a.signing_keypair.read().unwrap().as_ref().unwrap().to_bytes());
+        let a_sharing: [u8; 32] = hex::decode(&a_sharing_hex).unwrap().try_into().unwrap();
+        let (said_ed, said_ml) = pq_only_statement_of(PqOnlyProduct::Track, WRAP_A_UID, a_sharing, a_root, &a_secret);
+        // B: its own keys and root, A pinned with all four keys, and A's statement kept if asked.
+        let recipient = |root: u8, kept: bool| {
+            let (b, b_pub) = make_recipient();
+            b.import_pq_root(base64::Engine::encode(&b64, [root; 32])).unwrap();
+            b.pin_member_keys(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), a_sharing_hex.clone(), a_signing_hex.clone())
+                .unwrap();
+            b.pin_member_mldsa_key(
+                WRAP_CIRCLE.to_string(),
+                WRAP_A_UID.to_string(),
+                a_sharing_hex.clone(),
+                a_signing_hex.clone(),
+                hex_of(&kem_publication.kem_public_key),
+                hex_of(&publication.mldsa_public_key),
+                hex_of(&publication.pq_keys_signature),
+                hex_of(&publication.pq_keys_mldsa_signature),
+            )
+            .unwrap();
+            if kept {
+                let state = b
+                    .keep_member_pq_only(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), hex::encode(&said_ed), hex::encode(&said_ml))
+                    .unwrap();
+                assert_eq!(state, PqOnlyKeep::Kept);
+            }
+            (b, b_pub)
+        };
+        // A's seal of `key` at `version` for the recipient whose root is filled with `root`.
+        let seal_for = |root: u8, key: [u8; 32], version: u32, mldsa_root: [u8; 32]| {
+            let kem = pingolin_crypto::pq::derive_account_xwing_secret(&[root; 32]).public_key();
+            let circle = uuid_to_16_bytes(WRAP_CIRCLE).unwrap();
+            let sender = uuid_to_16_bytes(WRAP_A_UID).unwrap();
+            let to = uuid_to_16_bytes(WRAP_B_UID).unwrap();
+            let seal = seal_circle_key(&kem, &key, CIRCLE_KEY_WRAP_XWING_CONTEXT, &circle, version, &to).unwrap();
+            let digest = xwing_wrap_signature_digest(
+                DOMAIN_ROTATION_MEMBER_WRAP_XWING, &sender, &to, Some(&circle), None, version, &seal, &kem,
+            );
+            let signature = a.signing_keypair.read().unwrap().as_ref().unwrap().sign(&digest).to_bytes();
+            let half = pingolin_crypto::pq_sig::derive_account_mldsa_secret(&mldsa_root).sign(&digest).unwrap();
+            (hex::encode(seal), hex::encode(signature), hex::encode(half))
+        };
+        // A's classical wrap of its key in use (version 1) for B, signed with its Ed25519 key.
+        let wrap_for = |b_pub: &str| {
+            a.wrap_circle_key_for_member_full(
+                WRAP_CIRCLE.to_string(), b_pub.to_string(), WRAP_A_UID.to_string(), WRAP_B_UID.to_string(), String::new(),
+            )
+            .unwrap()
+        };
+        // What B is served: a classical wrap, a seal (with or without its half), or both.
+        let store = |b: &CryptoManager, wrap: Option<&MemberKeyBundle>, seal: Option<(String, String, String)>, with_half: bool| {
+            let (sealed, signature, half) = match seal {
+                Some((s, g, h)) => (Some(s), Some(g), with_half.then_some(h)),
+                None => (None, None, None),
+            };
+            b.store_circle_key_with_seal(
+                WRAP_CIRCLE.to_string(),
+                wrap.map(wrap_encrypted_key_hex).unwrap_or_default(),
+                wrap.map(|w| w.ephemeral_public_key.clone()).unwrap_or_default(),
+                1,
+                WRAP_A_UID.to_string(),
+                WRAP_B_UID.to_string(),
+                wrap.map(|w| w.wrap_signature.clone()),
+                None,
+                sealed,
+                signature,
+                half,
+            )
+        };
+        let held = |b: &CryptoManager| b.get_circle_key_version(WRAP_CIRCLE, 1).ok().map(|k| k.to_vec());
+        let refused = |r: Result<(), MobileError>| matches!(r, Err(MobileError::SignatureInvalid));
+
+        // Nothing kept: A's classical wrap is taken as it always was.
+        let (b, b_pub) = recipient(1, false);
+        store(&b, Some(&wrap_for(&b_pub)), None, false).expect("a classical wrap from a pinned member");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+
+        // Kept: not from the classical wrap, alone or beside a seal with one half or with a half
+        // by another ML-DSA key; nor from a seal alone with one half.
+        let (b, b_pub) = recipient(2, true);
+        assert_eq!(b.member_pq_only(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string()), PqOnlyKept::Kept);
+        let wrap = wrap_for(&b_pub);
+        assert!(refused(store(&b, Some(&wrap), None, false)), "their classical wrap alone");
+        assert!(refused(store(&b, Some(&wrap), Some(seal_for(2, circle_key, 1, a_root)), false)), "beside a seal with one half");
+        assert!(refused(store(&b, Some(&wrap), Some(seal_for(2, circle_key, 1, [9u8; 32])), true)), "beside a seal with another key's half");
+        assert!(refused(store(&b, None, Some(seal_for(2, circle_key, 1, a_root)), false)), "a seal alone with one half");
+        assert!(refused(store(&b, None, Some(seal_for(2, circle_key, 1, [9u8; 32])), true)), "a seal alone with another key's half");
+        assert_eq!(held(&b), None, "nothing was taken");
+
+        // Kept: taken from a seal signed by both halves, alone or beside their wrap.
+        store(&b, None, Some(seal_for(2, circle_key, 1, a_root)), true).expect("a paired seal alone");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+        let (b, b_pub) = recipient(3, true);
+        store(&b, Some(&wrap_for(&b_pub)), Some(seal_for(3, circle_key, 1, a_root)), true).expect("a paired seal beside the wrap");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+
+        // A version already held with the same bytes is not judged again: the copy A wrote
+        // before its statement keeps opening on the device that took it then.
+        let (b, b_pub) = recipient(4, false);
+        let before = wrap_for(&b_pub);
+        store(&b, Some(&before), None, false).expect("taken before the statement");
+        let state =
+            b.keep_member_pq_only(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string(), hex::encode(&said_ed), hex::encode(&said_ml)).unwrap();
+        assert_eq!(state, PqOnlyKeep::Kept);
+        store(&b, Some(&before), None, false).expect("the same copy, served again");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+
+        // The half is checked under the ML-DSA key kept with the statement: with the pinned
+        // ML-DSA key gone (a build that drops fields it does not know rewrote the pins), a
+        // member with nothing kept would pass any half; this one does not.
+        let (b, _) = recipient(5, true);
+        {
+            let mut pins = b.pinned_keys.write().unwrap();
+            let pin = pins.get_mut(&member_pin_key(WRAP_CIRCLE, WRAP_A_UID).unwrap()).unwrap();
+            pin.mldsa_pubkey_hex = None;
+            pin.kem_pubkey_hex = None;
+        }
+        assert_eq!(b.member_pq_only(WRAP_CIRCLE.to_string(), WRAP_A_UID.to_string()), PqOnlyKept::Kept);
+        assert!(refused(store(&b, None, Some(seal_for(5, circle_key, 1, [9u8; 32])), true)));
+        assert!(refused(store(&b, None, Some(seal_for(5, circle_key, 1, a_root)), false)));
+        store(&b, None, Some(seal_for(5, circle_key, 1, a_root)), true).expect("under the kept key");
+        assert_eq!(held(&b), Some(circle_key.to_vec()));
+    }
+
+    /// This account's own copy of a circle's key, as a seal alone, counts only as a pair. The
+    /// reader knows the ML-DSA key it must verify under (its own root's), so a seal in its own
+    /// name with the Ed25519 half alone, an empty half, or a half by another key is refused as
+    /// one whose signature fails, and no key is kept from it.
+    #[test]
+    fn our_own_copy_as_a_seal_alone_counts_only_with_its_mldsa_half() {
+        use pingolin_crypto::pq_wrap::{
+            seal_circle_key, xwing_wrap_signature_digest, CIRCLE_KEY_WRAP_XWING_CONTEXT,
+            DOMAIN_ROTATION_MEMBER_WRAP_XWING,
+        };
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let root = [5u8; 32];
+        let next_key = [8u8; 32];
+        // A device of the account that holds version 1 and is served version 2 as its own copy,
+        // as after a rotation on another of the account's devices.
+        let device = || {
+            let (a, _, _) = make_signer_with_circle(WRAP_CIRCLE, [7u8; 32].to_vec());
+            a.import_pq_root(base64::Engine::encode(&b64, root)).unwrap();
+            a
+        };
+        let own_seal = |a: &CryptoManager| {
+            let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+            let circle = uuid_to_16_bytes(WRAP_CIRCLE).unwrap();
+            let me = uuid_to_16_bytes(WRAP_A_UID).unwrap();
+            let seal = seal_circle_key(&kem, &next_key, CIRCLE_KEY_WRAP_XWING_CONTEXT, &circle, 2, &me).unwrap();
+            let digest = xwing_wrap_signature_digest(DOMAIN_ROTATION_MEMBER_WRAP_XWING, &me, &me, Some(&circle), None, 2, &seal, &kem);
+            let signature = a.signing_keypair.read().unwrap().as_ref().unwrap().sign(&digest).to_bytes();
+            (hex::encode(seal), hex::encode(signature), digest)
+        };
+        let half_by = |root: &[u8; 32], digest: &[u8]| {
+            hex::encode(pingolin_crypto::pq_sig::derive_account_mldsa_secret(root).sign(digest).unwrap())
+        };
+        let take = |a: &CryptoManager, seal: &str, signature: &str, half: Option<String>| {
+            a.store_circle_key_with_seal(
+                WRAP_CIRCLE.to_string(), String::new(), String::new(), 2, WRAP_A_UID.to_string(),
+                WRAP_A_UID.to_string(), None, None, Some(seal.to_string()), Some(signature.to_string()), half,
+            )
+        };
+        let held = |a: &CryptoManager| a.get_circle_key_version(WRAP_CIRCLE, 2).ok().map(|k| k.to_vec());
+
+        let a = device();
+        let (seal, signature, digest) = own_seal(&a);
+        take(&a, &seal, &signature, Some(half_by(&root, &digest))).expect("our own copy, signed by both halves");
+        assert_eq!(held(&a), Some(next_key.to_vec()));
+
+        for (half, why) in [
+            (None, "the Ed25519 half alone"),
+            (Some(String::new()), "an empty half"),
+            (Some("  ".to_string()), "a blank half"),
+            (Some(half_by(&[6u8; 32], &digest)), "a half by another root's key"),
+            (Some("zz".to_string()), "a half that is not hex"),
+        ] {
+            let a = device();
+            let (seal, signature, _) = own_seal(&a);
+            let refused = take(&a, &seal, &signature, half);
+            assert!(matches!(refused, Err(MobileError::SignatureInvalid)), "{why}: {refused:?}");
+            assert!(held(&a).is_none(), "{why}: no key kept");
+        }
     }
 
     /// A circle's first key as a seal alone: only under the confirmed sender's key, only
@@ -14505,12 +15548,13 @@ impl CryptoManager {
     /// `adopt_personal_key`: nothing else may replace a held personal key with
     /// a different one, and a replaced one is retired, not lost.
     #[allow(clippy::too_many_arguments)]
-    /// Post-quantum: the personal key `key` (version `key_version`) sealed to this account's
-    /// own X-Wing key, from the root, under
-    /// `PERSONAL_KEY_COPY_XWING_CONTEXT` for the nil UUID and `user_id`, with this account's
-    /// signature over the seal under the member wrap domain with `.xwing`, as the classical copy
-    /// is signed under the member wrap domain, and that signature's ML-DSA half when the
-    /// ML-DSA key derives. None without the root or the signing key.
+    /// The personal key `key` (version `key_version`) sealed to this account's
+    /// own X-Wing key, from the root, under `PERSONAL_KEY_COPY_XWING_CONTEXT`
+    /// for the nil UUID and `user_id`, with this account's signature over the
+    /// seal under the member wrap domain with `.xwing`, as the classical copy is
+    /// signed under the member wrap domain, and that signature's ML-DSA half.
+    /// Always a pair: None without the root, the signing key or the half, and
+    /// the copy then goes unsealed.
     fn seal_personal_copy(&self, user_id: &str, key_version: i32, key: &[u8]) -> Option<(String, String, Option<String>)> {
         use pingolin_crypto::pq_wrap::{
             seal_circle_key, xwing_wrap_signature_digest, DOMAIN_CIRCLE_MEMBER_WRAP_XWING,
@@ -14530,13 +15574,19 @@ impl CryptoManager {
             let signing = self.signing_keypair.read().unwrap_or_else(|e| e.into_inner());
             signing.as_ref()?.sign(&digest)
         };
-        Some((hex::encode(&seal), hex::encode(signature.to_bytes()), Self::mldsa_half(&root, &digest)))
+        let half = Self::mldsa_half(&root, &digest)?;
+        Some((hex::encode(&seal), hex::encode(signature.to_bytes()), Some(half)))
     }
 
-    /// The ML-DSA half of a signature over `digest`, by the account's ML-DSA key from `root`, hex.
-    /// None if the key does not derive or sign: the Ed25519 half then goes alone, as before
-    /// hybrid signatures.
+    /// The ML-DSA half of a signature over `digest`, by
+    /// the account's ML-DSA key from `root`, hex. None if the key does not derive or sign: the
+    /// Ed25519 half then goes alone, except on this account's own copies, which
+    /// are then not sealed.
     fn mldsa_half(root: &[u8; 32], digest: &[u8]) -> Option<String> {
+        #[cfg(test)]
+        if MLDSA_HALF_FAILS.with(|fails| fails.get()) {
+            return None;
+        }
         let secret = pingolin_crypto::pq_sig::derive_account_mldsa_secret(root);
         match secret.sign(digest) {
             Ok(half) => Some(hex::encode(half)),
@@ -14550,7 +15600,8 @@ impl CryptoManager {
     /// Whether an X-Wing seal's signature verifies under `signer_hex` (the rotation or member
     /// domain), over the digest that covers this account's own X-Wing key, with its ML-DSA half
     /// (`mldsa_hex`) under the signer's ML-DSA key when one is known here
-    /// (`seal_signer_mldsa_key`). False without the root.
+    /// (`seal_signer_mldsa_key`). This account's own copy (sender = recipient) verifies only
+    /// with its half. False without the root.
     #[allow(clippy::too_many_arguments)]
     fn xwing_seal_signed_by(
         &self,
@@ -14566,24 +15617,36 @@ impl CryptoManager {
         let Some(root) = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref().cloned() else {
             return false;
         };
-        // From the version the circle's records show a signer writing pairs, a seal needs its half.
-        if self.half_missing_where_required(mldsa_hex, circle_id, key_version) {
+        // This account's own copy needs its half, and so does any seal from the version the
+        // circle's records show a signer writing pairs.
+        let own = Self::own_copy(sender_user_id, recipient_user_id);
+        // A signer whose post-quantum-only statement is kept here signs seals only as pairs,
+        // checked under the ML-DSA key kept with the statement.
+        let held = self.held_signer(circle_id, sender_user_id, recipient_user_id);
+        if self.half_missing_where_required(mldsa_hex, circle_id, key_version, own || held.is_some()) {
             return false;
         }
         let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
-        let mldsa_key =
-            mldsa_hex.and_then(|_| self.seal_signer_mldsa_key(&root, sender_user_id, recipient_user_id, circle_id, signer_hex));
+        let required = own || held.is_some();
+        let mldsa_key = match held {
+            Some(kept) => kept,
+            None => mldsa_hex.and_then(|_| self.seal_signer_mldsa_key(&root, sender_user_id, recipient_user_id, circle_id, signer_hex)),
+        };
+        if required && mldsa_key.is_none() {
+            return false;
+        }
         Self::xwing_seal_signed_for(
             seal_hex, signature_hex, mldsa_hex, mldsa_key.as_ref(), signer_hex, sender_user_id, recipient_user_id,
             circle_id, key_version, &kem,
         )
     }
 
-    /// The ML-DSA key a seal signature's ML-DSA half must verify under (post-quantum signatures):
-    /// for this account's own copy, its own, from `root`
-    /// (the root the copy opens with); for another member's, the one pinned for them in this
-    /// circle (`pinned_mldsa_key`), never a served one. `None` when none is known here: the half
-    /// is then not checked, and the seal stands on its Ed25519 half as one without a half does.
+    /// The ML-DSA key a seal signature's ML-DSA half must verify under: for this account's
+    /// own copy, its own, from `root` (the root the copy opens with); for another
+    /// member's, the one pinned for them in this circle (`pinned_mldsa_key`), never a
+    /// served one. `None` when none is known here: another member's half is then not
+    /// checked, and their seal stands on its Ed25519 half as one without a half does; this
+    /// account's own copy is refused (`own_copy`).
     fn seal_signer_mldsa_key(
         &self,
         root: &[u8; 32],
@@ -14592,19 +15655,160 @@ impl CryptoManager {
         circle_id: &str,
         signer_hex: &str,
     ) -> Option<pingolin_crypto::pq_sig::MlDsaPublicKey> {
-        let same_id = |a: &str, b: &str| canonical_id("", a).ok().map_or(false, |a| canonical_id("", b).ok() == Some(a));
-        if same_id(sender_user_id, recipient_user_id) {
+        if Self::own_copy(sender_user_id, recipient_user_id) {
             return pingolin_crypto::pq_sig::derive_account_mldsa_secret(root).public_key().ok();
         }
         self.pinned_mldsa_key_with(circle_id, sender_user_id, signer_hex)
     }
 
-    /// Requiring the pair: a seal of a circle's key at `key_version`
-    /// with no ML-DSA half, where the circle's records show a signer who writes pairs at or below
-    /// that version (`pairs_required`): refused as a seal whose signature fails.
-    fn half_missing_where_required(&self, mldsa_hex: Option<&str>, circle_id: &str, key_version: i32) -> bool {
+    /// Whether a copy is the account's own: `sender_user_id` and `recipient_user_id`
+    /// name one account, under any spelling. An own-copy seal counts only as a pair:
+    /// it is only ever written by a device that holds the account's root, which signs
+    /// both halves, and the reader always knows the ML-DSA key it must verify under
+    /// (its own root's, or the restored root's that opens the seal). So an own-copy
+    /// seal with no half, or with one that cannot be checked, is refused as a seal
+    /// whose signature fails: nobody who can only forge the Ed25519 half can hand this
+    /// account a key in its own name as a seal.
+    fn own_copy(sender_user_id: &str, recipient_user_id: &str) -> bool {
+        canonical_id("", sender_user_id).ok().map_or(false, |sender| canonical_id("", recipient_user_id).ok() == Some(sender))
+    }
+
+    /// What a seal's signer is held to by a post-quantum-only statement this device has
+    /// kept for them, as pinned in the circle now. `Some`: held, so the seal's ML-DSA
+    /// half is required, and it is checked under the key inside: the ML-DSA key kept with
+    /// the statement, whatever is pinned or served since. When what is kept cannot be
+    /// read (an entry that does not read, or a store that cannot be read) the half is
+    /// required all the same, under the key pinned for them, and with none pinned no seal
+    /// of theirs stands. `None`: nothing is kept for them, they are not pinned in this
+    /// circle (the rule goes with the identity pinned now, and an app pins a sender
+    /// before it takes a first key from them), or the copy is this account's own
+    /// (`own_copy` seals are held to pairs already).
+    fn held_signer(
+        &self,
+        circle_id: &str,
+        sender_user_id: &str,
+        recipient_user_id: &str,
+    ) -> Option<Option<pingolin_crypto::pq_sig::MlDsaPublicKey>> {
+        if sender_user_id.is_empty() || Self::own_copy(sender_user_id, recipient_user_id) {
+            return None;
+        }
+        let key = member_pin_key(circle_id, sender_user_id).ok()?;
+        let user = canonical_id("user_id", sender_user_id).ok()?;
+        let unreadable = self.store_unreadable();
+        let pins = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner());
+        let pin = pins.get(&key)?;
+        let parse = |hex_key: Option<&String>| {
+            hex_key
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|bytes| pingolin_crypto::pq_sig::MlDsaPublicKey::from_bytes(&bytes).ok())
+        };
+        let kept = if unreadable {
+            PqOnlyKept::Unreadable
+        } else {
+            Self::pq_only_kept(&pins, &user, &pin.signing_pubkey_hex, &pin.sharing_pubkey_hex)
+        };
+        match kept {
+            PqOnlyKept::None => None,
+            PqOnlyKept::Kept => {
+                let mark = pq_only_mark_key(&user, &pin.signing_pubkey_hex).and_then(|mark| pins.get(&mark));
+                Some(parse(mark.and_then(|record| record.mldsa_pubkey_hex.as_ref())))
+            }
+            PqOnlyKept::Unreadable => Some(parse(pin.mldsa_pubkey_hex.as_ref())),
+        }
+    }
+
+    /// Whether the account `user_id`, as the identity with `signing_key_hex`, is held to
+    /// pairs on this device, and under which ML-DSA key their halves are checked. A
+    /// statement is kept for an identity, not for a circle: the question is asked for the
+    /// signing key the caller verifies under, which in a circle the account is not pinned
+    /// in yet is the one this device has trusted for them anywhere
+    /// (`pinned_signing_key`). So the invitation that brings this device into a new
+    /// circle is held to the statement too.
+    ///
+    /// `Some`: a statement is kept for that identity. The key inside is the one kept with it.
+    /// When the kept entry does not read, names another sharing key than the one this device
+    /// goes by for them (`sharing_key_hex`, else the circle's pin, else the identity pin, each
+    /// only while it is for this signing key), or the store cannot be read, it is the key pinned
+    /// for them in the circle with that signing key, and with none pinned nothing of theirs
+    /// counts. `None`: nothing is kept for that identity.
+    pub(crate) fn held_member_key(
+        &self,
+        circle_id: &str,
+        user_id: &str,
+        signing_key_hex: &str,
+        sharing_key_hex: Option<&str>,
+    ) -> Option<Option<pingolin_crypto::pq_sig::MlDsaPublicKey>> {
+        let user = canonical_id("user_id", user_id).ok()?;
+        let mark = pq_only_mark_key(&user, signing_key_hex)?;
+        let kept = if self.store_unreadable() {
+            None
+        } else {
+            // Lock order: pinned_keys, then identity_pins.
+            let pins = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner());
+            let record = pins.get(&mark)?;
+            let known_sharing = sharing_key_hex.map(str::to_string).or_else(|| {
+                let pinned = member_pin_key(circle_id, user_id).ok().and_then(|key| pins.get(&key).cloned());
+                let identity = self.identity_pins.read().unwrap_or_else(|e| e.into_inner());
+                pinned
+                    .or_else(|| identity_reference(&pins, &identity, &user))
+                    .filter(|pin| pin.signing_pubkey_hex.eq_ignore_ascii_case(signing_key_hex))
+                    .map(|pin| pin.sharing_pubkey_hex)
+            });
+            let reads = pq_only_mark_reads(&mark, record)
+                && known_sharing.as_deref().map_or(true, |sharing| record.sharing_pubkey_hex.eq_ignore_ascii_case(sharing));
+            reads.then(|| {
+                record
+                    .mldsa_pubkey_hex
+                    .as_ref()
+                    .and_then(|key| hex::decode(key).ok())
+                    .and_then(|bytes| pingolin_crypto::pq_sig::MlDsaPublicKey::from_bytes(&bytes).ok())
+            })
+        };
+        Some(match kept {
+            Some(key) => key,
+            None => self.pinned_mldsa_key_with(circle_id, user_id, signing_key_hex),
+        })
+    }
+
+    /// The X-Wing key kept with a member's post-quantum-only statement, for the identity pinned
+    /// in the circle now: the only key a writer seals to for them from then on.
+    fn kept_kem_key(&self, circle_id: &str, user_id: &str) -> KeptKem {
+        let (Ok(key), Ok(user)) = (member_pin_key(circle_id, user_id), canonical_id("user_id", user_id)) else {
+            return KeptKem::Nothing;
+        };
+        let unreadable = self.store_unreadable();
+        let pins = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner());
+        let Some(pin) = pins.get(&key) else { return KeptKem::Nothing };
+        if unreadable {
+            return KeptKem::Unreadable;
+        }
+        match Self::pq_only_kept(&pins, &user, &pin.signing_pubkey_hex, &pin.sharing_pubkey_hex) {
+            PqOnlyKept::None => KeptKem::Nothing,
+            PqOnlyKept::Unreadable => KeptKem::Unreadable,
+            PqOnlyKept::Kept => pq_only_mark_key(&user, &pin.signing_pubkey_hex)
+                .and_then(|mark| pins.get(&mark))
+                .and_then(|record| record.kem_pubkey_hex.clone())
+                .map_or(KeptKem::Unreadable, KeptKem::Key),
+        }
+    }
+
+    /// Whether this device holds exactly `key` for `circle_id` at `key_version` already.
+    fn holds_same_key(&self, circle_id: &str, key_version: i32, key: &[u8]) -> bool {
+        self.circle_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&CircleKey::of(circle_id))
+            .and_then(|versions| versions.get(&key_version))
+            .is_some_and(|held| ct_eq(held, key))
+    }
+
+    /// A seal with no ML-DSA half where one is required, refused as a seal whose signature
+    /// fails. Required on this account's own copy (`own`), and on a seal of a circle's key at
+    /// `key_version` where the circle's records show a signer who writes pairs at or below
+    /// that version (`pairs_required`).
+    fn half_missing_where_required(&self, mldsa_hex: Option<&str>, circle_id: &str, key_version: i32, own: bool) -> bool {
         let missing = mldsa_hex.map_or(true, |h| h.trim().is_empty());
-        missing && u32::try_from(key_version).is_ok_and(|version| self.pairs_required(circle_id, version))
+        missing && (own || u32::try_from(key_version).is_ok_and(|version| self.pairs_required(circle_id, version)))
     }
 
     /// Whether a seal signature's ML-DSA half stands beside an Ed25519 half that verified over
@@ -14823,8 +16027,14 @@ impl CryptoManager {
         };
         // The signer's ML-DSA key, looked up under the circle as the app names it.
         let pin_circle = circle_id;
-        // From the version the circle's records show a signer writing pairs, a seal needs its half.
-        if self.half_missing_where_required(mldsa_hex, pin_circle, key_version) {
+        // This account's own copy needs its half, and so does any seal from the version the
+        // circle's records show a signer writing pairs.
+        let own = Self::own_copy(sender_user_id, recipient_user_id);
+        // A signer whose post-quantum-only statement is kept here signs seals only as pairs,
+        // checked under the ML-DSA key kept with the statement.
+        let held = self.held_signer(pin_circle, sender_user_id, recipient_user_id);
+        let required = own || held.is_some();
+        if self.half_missing_where_required(mldsa_hex, pin_circle, key_version, required) {
             return None;
         }
         // The account's own copy of its personal key (any spelling of its slot) is sealed for
@@ -14839,8 +16049,13 @@ impl CryptoManager {
         let signer = VerifyingKey::from_bytes(&signer).ok()?;
         let root = self.pq_root.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
         let signer_hex = hex::encode(signer.to_bytes());
-        let mldsa_key =
-            mldsa_hex.and_then(|_| self.seal_signer_mldsa_key(&root, sender_user_id, recipient_user_id, pin_circle, &signer_hex));
+        let mldsa_key = match held {
+            Some(kept) => kept,
+            None => mldsa_hex.and_then(|_| self.seal_signer_mldsa_key(&root, sender_user_id, recipient_user_id, pin_circle, &signer_hex)),
+        };
+        if required && mldsa_key.is_none() {
+            return None;
+        }
         let secret = pingolin_crypto::pq::derive_account_xwing_secret(&root);
         let kem = secret.public_key();
         let seal = hex::decode(seal_hex).ok()?;
@@ -15283,17 +16498,22 @@ impl CryptoManager {
         // The unwrap is done: release our private key's read guard before
         // anything below persists (persist_keys reads that lock again).
         drop(guard);
-        // Post-quantum: an X-Wing seal beside the classical wrap must hold the
-        // same key, under the signer the classical wrap verified under. The
-        // classical wrap is the source of truth for now, so a seal that does
-        // not verify or open is set aside; one that opens to another key is a
-        // tampered row, refused.
+        // An X-Wing seal beside the classical wrap must hold the same key, under
+        // the signer the classical wrap verified under. The classical wrap is the
+        // source of truth for now, so a seal that does not verify or open is set
+        // aside; one that opens to another key is a tampered row, refused.
+        // `sender_held`: the sender is a member whose post-quantum-only statement
+        // this device has kept. `via_paired_seal`: the copy came as a seal of
+        // theirs signed by both halves.
+        let sender_held = !is_self_wrap && self.held_signer(&circle_id, &sender_user_id, &recipient_user_id).is_some();
+        let mut via_paired_seal = false;
         if let Some((seal_hex, seal_sig_hex, seal_mldsa_hex)) = pq_wrap.as_ref().filter(|(s, g, _)| !s.is_empty() && !g.is_empty()) {
             match self.open_xwing_wrap(
                 seal_hex, seal_sig_hex, seal_mldsa_hex.as_deref(), signer_used.as_deref(), &sender_user_id,
                 &recipient_user_id, &circle_id, key_version,
             ) {
-                Some(sealed_key) if ct_eq(&sealed_key[..], &decrypted[..]) => {}
+                // From a held sender the seal opened only signed by both halves: the key is the seal's.
+                Some(sealed_key) if ct_eq(&sealed_key[..], &decrypted[..]) => via_paired_seal = sender_held,
                 Some(_) => {
                     tracing::warn!(
                         "store_circle_key: REFUSING circle {} v{}: its X-Wing seal holds another key",
@@ -15308,6 +16528,19 @@ impl CryptoManager {
                     );
                 }
             }
+        }
+        // A key this device does not hold yet is not taken from a classical wrap
+        // of a member who is post-quantum only, nor from a seal of theirs with one
+        // half. A version already held with these very bytes is the re-import it
+        // always was, so a copy they wrote before their statement keeps opening
+        // here; a device that does not hold it asks for access, and a member's app
+        // replaces the stored copy.
+        if sender_held && !via_paired_seal && !self.holds_same_key(&circle_id, key_version, &decrypted) {
+            tracing::warn!(
+                "store_circle_key: REFUSING circle {} v{}: a copy from a member who is post-quantum only counts only as a seal signed by both halves",
+                circle_id, key_version
+            );
+            return Err(MobileError::SignatureInvalid);
         }
 
         self.store_opened_circle_key(
@@ -15431,15 +16664,24 @@ impl CryptoManager {
             signer_hex.filter(|_| authenticated).into_iter().collect()
         };
         // Its ML-DSA half under the restored identity's own key for our own copy, else the
-        // sender's pinned one.
+        // sender's pinned one; for a sender whose post-quantum-only statement is kept here,
+        // the ML-DSA key kept with it.
+        let held = if is_self_wrap { None } else { self.held_signer(&circle_id, &sender_user_id, &recipient_user_id) };
+        let sender_held = held.is_some();
         let mldsa_key = if is_self_wrap {
             earlier_mldsa
+        } else if let Some(kept) = held {
+            kept
         } else {
             self.pinned_mldsa_key(circle_id.clone(), sender_user_id.clone())
                 .and_then(|pinned| hex::decode(pinned).ok())
                 .and_then(|pinned| pingolin_crypto::pq_sig::MlDsaPublicKey::from_bytes(&pinned).ok())
         };
-        let verified = signers.iter().any(|signer| {
+        // Our own copy counts only as a pair, under the restored root's ML-DSA key; so does a
+        // held sender's, under the kept one.
+        let half_checkable =
+            seal_mldsa_hex.as_deref().is_some_and(|half| !half.trim().is_empty()) && mldsa_key.is_some();
+        let verified = (!(is_self_wrap || sender_held) || half_checkable) && signers.iter().any(|signer| {
             Self::xwing_seal_signed_for(
                 &seal_hex, &seal_sig_hex, seal_mldsa_hex.as_deref(), mldsa_key.as_ref(), signer, &sender_user_id,
                 &recipient_user_id, &circle_id, key_version, &earlier_kem,
@@ -16376,29 +17618,40 @@ mod previous_identity_tests {
         assert!(a.new_signing.verifying_key().verify_strict(&digest, &Signature::from_bytes(&signature)).is_ok());
 
         let encrypted = format!("{}{}", copy.encrypted_key.nonce, copy.encrypted_key.ciphertext);
-        let take = |cm: &CryptoManager, seal: (String, String)| {
+        let take = |cm: &CryptoManager, seal: (String, String, Option<String>)| {
             cm.store_circle_key_with_seal(
                 PERSONAL_KEY_ID.into(), encrypted.clone(), copy.ephemeral_public_key.clone(), copy.key_version,
                 USER.into(), USER.into(), Some(copy.wrap_signature.clone()), None, Some(seal.0), Some(seal.1),
-                None,
+                seal.2,
             )
         };
+        let own_half = copy.pq_wrap_signature_mldsa_hex.clone().expect("an own-copy seal comes as a pair");
         let other = device_after(&a);
         other.import_pq_root(root.clone()).unwrap();
-        take(&other, (copy.pq_wrap_hex.clone().unwrap(), copy.pq_wrap_signature_hex.clone().unwrap()))
+        take(&other, (copy.pq_wrap_hex.clone().unwrap(), copy.pq_wrap_signature_hex.clone().unwrap(), Some(own_half)))
             .expect("the copy with its seal: the same key");
         assert_eq!(other.personal_key_in_use().unwrap().to_vec(), personal);
 
+        // A seal of another key, signed as our own by both halves, beside the copy: a tampered row.
         let wrong = seal_circle_key(&kem, &[0x42u8; 32], PERSONAL_KEY_COPY_XWING_CONTEXT, &nil, 1, &me).unwrap();
         let digest = xwing_wrap_signature_digest(DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &me, &me, Some(&nil), None, 1, &wrong, &kem);
         let wrong_signature = a.new_signing.sign(&digest).to_bytes();
+        let wrong_half = hex::encode(pingolin_crypto::pq_sig::derive_account_mldsa_secret(&[6u8; 32]).sign(&digest).unwrap());
         let third = device_after(&a);
-        third.import_pq_root(root).unwrap();
+        third.import_pq_root(root.clone()).unwrap();
         assert!(matches!(
-            take(&third, (hex::encode(&wrong), hex::encode(wrong_signature))),
+            take(&third, (hex::encode(&wrong), hex::encode(wrong_signature), Some(wrong_half))),
             Err(MobileError::SignatureInvalid)
         ), "a seal of another key beside the copy is a tampered row");
         assert!(third.personal_key_in_use().is_none());
+
+        // The same seal with its Ed25519 half alone is no seal of ours. Beside the wrap it is
+        // set aside, as one whose signature fails, and the wrap stands by itself.
+        let fourth = device_after(&a);
+        fourth.import_pq_root(root).unwrap();
+        take(&fourth, (hex::encode(&wrong), hex::encode(wrong_signature), None))
+            .expect("the seal is set aside: it cannot be told a tampered row without its half");
+        assert_eq!(fourth.personal_key_in_use().unwrap().to_vec(), personal, "the wrap's key, not the seal's");
     }
 
     /// Seals alone after an email reset: a seal made for an earlier identity opens with
@@ -16418,15 +17671,18 @@ mod previous_identity_tests {
         let a = reset_account();
         let old_kem = pingolin_crypto::pq::derive_account_xwing_secret(&old_root).public_key();
         let me = uuid_to_16_bytes(USER).unwrap();
-        // `key` sealed to the old identity's X-Wing key for (slot, v1), from `sender`, signed by `signer`.
-        let sealed = |slot: &str, sender: &str, key: &[u8; 32], signer: &SigningKey| -> (String, String) {
+        // `key` sealed to the old identity's X-Wing key for (slot, v1), from `sender`, signed by `signer`,
+        // and, for our own copy, by the old identity's ML-DSA key (an own copy is a pair).
+        let sealed = |slot: &str, sender: &str, key: &[u8; 32], signer: &SigningKey| -> (String, String, Option<String>) {
             let context = if slot == PERSONAL_KEY_ID { PERSONAL_KEY_COPY_XWING_CONTEXT } else { CIRCLE_KEY_WRAP_XWING_CONTEXT };
             let circle = uuid_to_16_bytes(slot).unwrap();
             let from = uuid_to_16_bytes(sender).unwrap();
             let seal = seal_circle_key(&old_kem, key, context, &circle, 1, &me).unwrap();
             let digest =
                 xwing_wrap_signature_digest(DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &from, &me, Some(&circle), None, 1, &seal, &old_kem);
-            (hex::encode(&seal), hex::encode(signer.sign(&digest).to_bytes()))
+            let half = (sender == USER)
+                .then(|| hex::encode(pingolin_crypto::pq_sig::derive_account_mldsa_secret(&old_root).sign(&digest).unwrap()));
+            (hex::encode(&seal), hex::encode(signer.sign(&digest).to_bytes()), half)
         };
         // The old root, as the account portal hands it over at a restore.
         let restored_root = || {
@@ -16450,11 +17706,11 @@ mod previous_identity_tests {
             }
             dev
         };
-        let take = |dev: &CryptoManager, slot: &str, sender: &str, copy: &(String, String)| {
+        let take = |dev: &CryptoManager, slot: &str, sender: &str, copy: &(String, String, Option<String>)| {
             dev.store_circle_key_with_seal(
                 slot.into(), String::new(), String::new(), 1, sender.into(), USER.into(), None, None,
                 Some(copy.0.clone()), Some(copy.1.clone()),
-                None,
+                copy.2.clone(),
             )
         };
 
@@ -16465,6 +17721,19 @@ mod previous_identity_tests {
         assert!(dev.has_circle_key(PERSONAL_KEY_ID.into()), "kept, to read old rows");
         assert!(!dev.has_circle_key_in_use(PERSONAL_KEY_ID.into()), "never the key in use");
         assert!(dev.personal_copy_superseded_by_reset_from_seal(own.0.clone(), USER.into(), 1));
+
+        // Without its ML-DSA half, or with one by another root's key (the current root's
+        // included), our own copy from before the reset is refused.
+        let own_digest = xwing_wrap_signature_digest(
+            DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &me, &me, Some(&[0u8; 16]), None, 1, &hex::decode(&own.0).unwrap(), &old_kem,
+        );
+        let half_by = |root: &[u8; 32]| hex::encode(pingolin_crypto::pq_sig::derive_account_mldsa_secret(root).sign(&own_digest).unwrap());
+        for (half, why) in [(None, "no half"), (Some(String::new()), "an empty half"), (Some(half_by(&new_root)), "the current root's half")] {
+            let dev = device(true);
+            let refused = take(dev.as_ref(), PERSONAL_KEY_ID, USER, &(own.0.clone(), own.1.clone(), half));
+            assert!(matches!(refused, Err(MobileError::SignatureInvalid)), "{why}: {refused:?}");
+            assert!(!dev.has_circle_key(PERSONAL_KEY_ID.into()), "{why}");
+        }
 
         // Signed by anyone else: refused.
         let forged = sealed(PERSONAL_KEY_ID, USER, &[9u8; 32], &crate::os_rng::random_signing_key());
@@ -16495,7 +17764,7 @@ mod previous_identity_tests {
         let circle = uuid_to_16_bytes(OTHER_CIRCLE).unwrap();
         let seal = seal_circle_key(&current_kem, &[6u8; 32], CIRCLE_KEY_WRAP_XWING_CONTEXT, &circle, 1, &me).unwrap();
         pin(OTHER_CIRCLE);
-        let spoilt = (hex::encode(&seal), hex::encode([1u8; 64]));
+        let spoilt = (hex::encode(&seal), hex::encode([1u8; 64]), None);
         let refused = take(dev.as_ref(), OTHER_CIRCLE, MEMBER, &spoilt);
         assert!(matches!(refused, Err(MobileError::SignatureInvalid)), "{refused:?}");
     }
@@ -16565,16 +17834,19 @@ mod previous_identity_tests {
         let personal = dev.personal_key_in_use().unwrap().to_vec();
         let copy = dev.publishable_personal_key(PERSONAL_KEY_ID.into(), USER.into()).unwrap();
         let (seal, sig) = (copy.pq_wrap_hex.clone().unwrap(), copy.pq_wrap_signature_hex.clone().unwrap());
+        // The copy is the account's own, so its seal counts only with its ML-DSA half.
+        let half = copy.pq_wrap_signature_mldsa_hex.clone();
+        assert!(half.is_some(), "an own-copy seal comes as a pair");
         let recorded = copy.user_pseudonym.clone();
 
         assert_eq!(
-            dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(sig.clone()), 1, None),
+            dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(sig.clone()), 1, half.clone()),
             PublishedCopyStatus::Opens
         );
         let mut spoilt = hex::decode(&sig).unwrap();
         spoilt[0] ^= 1;
         assert_eq!(
-            dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(hex::encode(&spoilt)), 1, None),
+            dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(hex::encode(&spoilt)), 1, half.clone()),
             PublishedCopyStatus::Unsigned
         );
 
@@ -16582,33 +17854,54 @@ mod previous_identity_tests {
         let other = device_after(&a);
         other.import_pq_root(root.clone()).unwrap();
         assert_eq!(
-            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), hex::encode(&spoilt), 1, recorded.clone(), None),
+            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), hex::encode(&spoilt), 1, recorded.clone(), half.clone()),
             PersonalKeyVerdict::SignatureInvalid
         );
         assert_eq!(
-            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), None),
+            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), half.clone()),
             PersonalKeyVerdict::Adopt
         );
         assert_eq!(
-            other.adopt_personal_key_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), None).unwrap(),
+            other.adopt_personal_key_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), half.clone()).unwrap(),
             PersonalKeyVerdict::Adopt
         );
         assert_eq!(other.personal_key_in_use().unwrap().to_vec(), personal);
         assert_eq!(
-            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), None),
+            other.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), half.clone()),
             PersonalKeyVerdict::OwnCopyMatches
         );
 
         // Without the root the seal does not open; a device with no key has nothing to compare.
         let rootless = device_after(&a);
         assert_eq!(
-            rootless.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded, None),
+            rootless.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), half.clone()),
             PersonalKeyVerdict::SignatureInvalid
         );
         assert_eq!(
-            rootless.check_published_personal_copy_from_seal(USER.into(), seal, Some(sig), 1, None),
+            rootless.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(sig.clone()), 1, half.clone()),
             PublishedCopyStatus::NoKeyHere
         );
+
+        // With its Ed25519 half alone the copy is not the account's own. The holder reads it as
+        // unsigned (and publishes the pair again); a device without the key does not adopt it,
+        // by check or by adoption, and keeps no key from it.
+        for missing in [None, Some(String::new()), Some("  ".to_string())] {
+            assert_eq!(
+                dev.check_published_personal_copy_from_seal(USER.into(), seal.clone(), Some(sig.clone()), 1, missing.clone()),
+                PublishedCopyStatus::Unsigned
+            );
+            let fresh = device_after(&a);
+            fresh.import_pq_root(root.clone()).unwrap();
+            assert_eq!(
+                fresh.check_personal_key_adoption_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), missing.clone()),
+                PersonalKeyVerdict::SignatureInvalid
+            );
+            assert_eq!(
+                fresh.adopt_personal_key_from_seal(USER.into(), seal.clone(), sig.clone(), 1, recorded.clone(), missing).unwrap(),
+                PersonalKeyVerdict::SignatureInvalid
+            );
+            assert!(fresh.personal_key_in_use().is_none());
+        }
     }
 
     /// Retiring the classical copies: a personal copy with a seal of its own key keeps
@@ -16628,8 +17921,11 @@ mod previous_identity_tests {
         dev.import_pq_root(root.clone()).unwrap();
         let sealed = dev.publishable_personal_key(PERSONAL_KEY_ID.into(), USER.into()).unwrap();
         let wrap = |c: &PublishablePersonalKey| format!("{}{}", c.encrypted_key.nonce, c.encrypted_key.ciphertext);
-        let seal_of = |c: &PublishablePersonalKey| (c.pq_wrap_hex.clone().unwrap(), c.pq_wrap_signature_hex.clone().unwrap());
-        let plan = |on: &CryptoManager, c: &PublishablePersonalKey, signature: Option<String>, seal: Option<(String, String)>| {
+        // A copy's seal, with its signature's two halves (an own-copy seal is a pair).
+        let seal_of = |c: &PublishablePersonalKey| {
+            (c.pq_wrap_hex.clone().unwrap(), c.pq_wrap_signature_hex.clone().unwrap(), c.pq_wrap_signature_mldsa_hex.clone())
+        };
+        let plan = |on: &CryptoManager, c: &PublishablePersonalKey, signature: Option<String>, seal: Option<(String, String, Option<String>)>| {
             on.personal_copy_seal_alone_plan(
                 USER.into(),
                 wrap(c),
@@ -16637,19 +17933,31 @@ mod previous_identity_tests {
                 c.key_version,
                 signature,
                 seal.as_ref().map(|s| s.0.clone()),
-                seal.map(|s| s.1),
-                None,
+                seal.as_ref().map(|s| s.1.clone()),
+                seal.and_then(|s| s.2),
             )
         };
 
+        assert!(seal_of(&sealed).2.is_some());
         assert_eq!(plan(&dev, &sealed, Some(sealed.wrap_signature.clone()), Some(seal_of(&sealed))), P::Drop);
+        // A seal with its Ed25519 half alone is not the account's own: the wrap stays.
+        let (seal_hex, seal_signature, _) = seal_of(&sealed);
+        assert_eq!(
+            plan(&dev, &sealed, Some(sealed.wrap_signature.clone()), Some((seal_hex, seal_signature, None))),
+            P::Keep
+        );
 
-        let P::Seal { pq_wrap_hex, pq_wrap_signature_hex, .. } = plan(&dev, &bare, Some(bare.wrap_signature.clone()), None) else {
+        let P::Seal { pq_wrap_hex, pq_wrap_signature_hex, pq_wrap_signature_mldsa_hex } =
+            plan(&dev, &bare, Some(bare.wrap_signature.clone()), None)
+        else {
             panic!("a signed wrap alone is sealed here");
         };
         assert_eq!(hex::decode(&pq_wrap_hex).unwrap().len(), 1193);
+        assert_eq!(pq_wrap_signature_mldsa_hex.as_ref().map(|h| h.len()), Some(6618), "the new seal is a pair");
         assert_eq!(
-            dev.check_published_personal_copy_from_seal(USER.into(), pq_wrap_hex, Some(pq_wrap_signature_hex), 1, None),
+            dev.check_published_personal_copy_from_seal(
+                USER.into(), pq_wrap_hex, Some(pq_wrap_signature_hex), 1, pq_wrap_signature_mldsa_hex,
+            ),
             PublishedCopyStatus::Opens,
             "the new seal opens to the key in use and carries the account's own signature"
         );
@@ -16659,7 +17967,7 @@ mod previous_identity_tests {
         let mut spoilt = hex::decode(&bare.wrap_signature).unwrap();
         spoilt[1] ^= 1;
         assert_eq!(plan(&dev, &bare, Some(hex::encode(&spoilt)), None), P::Keep);
-        let (half_seal, _) = seal_of(&sealed);
+        let (half_seal, _, _) = seal_of(&sealed);
         assert_eq!(
             dev.personal_copy_seal_alone_plan(
                 USER.into(), wrap(&sealed), sealed.ephemeral_public_key.clone(), 1, Some(sealed.wrap_signature.clone()),
@@ -17596,6 +18904,61 @@ mod canonical_ids {
         assert_eq!(pins_of(&fresh), (vec![format!("{CIRCLE}:{USER}")], vec![USER.to_string()]));
     }
 
+    /// A kept post-quantum-only statement is an entry of the stored pins blob under its
+    /// own key. It is read back as stored and written back as stored, whatever else
+    /// rewrites the blob, whether or not it reads; one that does not read answers
+    /// Unreadable for its identity.
+    #[test]
+    fn a_kept_statement_is_read_and_written_back_as_stored() {
+        let pin = |sharing: &str, mldsa: Option<String>, kem: Option<String>| PinRecord {
+            sharing_pubkey_hex: sharing.into(),
+            signing_pubkey_hex: SIGNING.into(),
+            first_pinned_at: 100,
+            last_verified_at: 100,
+            user_approved_change_at: None,
+            mldsa_pubkey_hex: mldsa,
+            kem_pubkey_hex: kem,
+        };
+        let other_user = "d4d4d4d4-0000-4000-8000-0000000000d4";
+        let kept = pin(SHARING, Some("ab".repeat(1952)), Some("cd".repeat(1216)));
+        let unread = pin(SHARING, Some("ab".repeat(1952)), None);
+        let mut pins: HashMap<String, PinRecord> = HashMap::new();
+        pins.insert(format!("{CIRCLE}:{USER}"), pin(SHARING, None, None));
+        pins.insert(format!("{CIRCLE}:{other_user}"), pin(SHARING, None, None));
+        pins.insert(format!("{PQ_ONLY_MARK_PREFIX}{USER}:{SIGNING}"), kept.clone());
+        pins.insert(format!("{PQ_ONLY_MARK_PREFIX}{other_user}:{SIGNING}"), unread.clone());
+        let store = MemStore::default();
+        let shared = store.0.clone();
+        *store.0.lock().unwrap() = Some(StoredKeyData {
+            private_key: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]),
+            circle_keys_json: "{}".into(),
+            pinned_keys_json: Some(serde_json::to_string(&pins).unwrap()),
+            signing_private_key_b64: None,
+            pq_root_b64: None,
+        });
+        let cm = CryptoManager::new();
+        cm.register_secure_storage(Box::new(store));
+        assert!(cm.load_persisted_keys().unwrap());
+        assert_eq!(cm.member_pq_only(CIRCLE.into(), USER.into()), PqOnlyKept::Kept);
+        assert_eq!(cm.member_pq_only(CIRCLE.into(), other_user.into()), PqOnlyKept::Unreadable, "never None");
+
+        // Something else rewrites the blob: another member is pinned, and a member's pins are retired.
+        let third = "e5e5e5e5-0000-4000-8000-0000000000e5";
+        cm.pin_member_keys(CIRCLE.into(), third.into(), "11".repeat(32), "22".repeat(32)).unwrap();
+        cm.retain_member_pins(CIRCLE.into(), vec![USER.into(), third.into()]).unwrap();
+        let written: HashMap<String, PinRecord> =
+            serde_json::from_str(shared.lock().unwrap().as_ref().unwrap().pinned_keys_json.as_ref().unwrap()).unwrap();
+        let same = |a: &PinRecord, b: &PinRecord| serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap();
+        assert!(same(&written[&format!("{PQ_ONLY_MARK_PREFIX}{USER}:{SIGNING}")], &kept));
+        assert!(same(&written[&format!("{PQ_ONLY_MARK_PREFIX}{other_user}:{SIGNING}")], &unread), "kept as stored");
+        // The retired member's pin went; what was kept about their identity did not, and it
+        // counts again when they are pinned again on the same keys.
+        assert!(!written.contains_key(&format!("{CIRCLE}:{other_user}")));
+        assert_eq!(cm.member_pq_only(CIRCLE.into(), other_user.into()), PqOnlyKept::None, "not pinned here now");
+        cm.pin_member_keys(CIRCLE.into(), other_user.into(), SHARING.into(), SIGNING.into()).unwrap();
+        assert_eq!(cm.member_pq_only(CIRCLE.into(), other_user.into()), PqOnlyKept::Unreadable);
+    }
+
     #[test]
     fn two_spellings_of_one_member_read_at_load_as_one_pin() {
         // Stored by an older SDK: the same member under two spellings.
@@ -18442,7 +19805,7 @@ mod canonical_ids {
             "import_key_chain_link", "import_refresh_records", "note_circle_has_records", "sign_circle_head", "sign_wrap",
             "sign_membership_statement", "sign_invitation_to_account", "sign_invitation_to_email", "sign_membership_admission",
             "renew_invitation", "store_first_circle_key", "store_first_circle_key_from_seal", "pin_member_keys",
-            "approve_member_key_change", "forget_circle", "pin_member_mldsa_key",
+            "approve_member_key_change", "forget_circle", "pin_member_mldsa_key", "keep_member_pq_only",
             "discard_unconfirmed_rotation", "prepare_recorded_circle_creation", "discard_circle_creation",
             "finalize_circle_creation", "wrap_avatar_key_for_circle", "unwrap_avatar_key_for_circle",
             "seal_circle_key_for_member",
@@ -18516,6 +19879,9 @@ mod canonical_ids {
             "encrypt_note", "decrypt_note", "decrypt_with_password", "decrypt_alert_conditions", "evaluate_place_alert",
             "evaluate_inactivity_alert", "generate_signing_keypair", "import_signing_private_key", "signing_public_key_hex",
             "verify_wrap", "pinned_sharing_key", "pinned_signing_key", "pinned_mldsa_key", "verify_account_pq_keys", "compute_safety_number", "retain_member_pins",
+            // What this device kept about an identity's post-quantum-only statement: a fact
+            // about pins and the account's own public keys, no circle's key.
+            "member_pq_only", "keep_own_pq_only", "own_pq_only",
             "export_member_pins", "import_member_pins", "generate_signing_keypair_detached", "refresh_eligibility", "chain_role",
             "refresh_head_versions", "circle_has_refresh_records", "is_behind", "newest_held_version",
             "verify_circle_head", "verify_own_membership_statement", "verify_membership_statement", "parse_membership_statement",
@@ -18614,6 +19980,12 @@ mod canonical_ids {
                 "ML-DSA pin",
                 &spelled,
             );
+            refused(
+                cm.keep_member_pq_only(s(), USER.into(), "00".repeat(64), "00".repeat(3309)).map(|_| ()),
+                "post-quantum-only statement",
+                &spelled,
+            );
+            assert_eq!(cm.member_pq_only(s(), USER.into()), PqOnlyKept::None, "nobody is a member of a personal slot ({spelled})");
             assert!(!cm.forget_circle(s()), "forget with {spelled}");
             // An unconfirmed rotation an older SDK kept for the slot: never discarded.
             cm.unconfirmed_rotations.write().unwrap().insert(CircleKey::of(PERSONAL_KEY_ID), 1);

@@ -37,9 +37,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportSection {
-    /// "From a file" — user picks a file they already have.
+    /// "From a file": user picks a file they already have.
     File,
-    /// "Connect an account" — user authenticates with a provider and
+    /// "Connect an account": user authenticates with a provider and
     /// the client fetches notes through that provider's API.
     Connect,
 }
@@ -56,7 +56,7 @@ pub enum AuthMethod {
         external_url: String,
         mime_types: Vec<String>,
     },
-    /// OAuth 2.0 authorization-code flow with PKCE — safe for public
+    /// OAuth 2.0 authorization-code flow with PKCE, safe for public
     /// clients (no shipped secret).
     OAuth2Pkce(OAuthConfig),
     /// Username + password / API token entered into a credential form.
@@ -103,7 +103,7 @@ pub struct ProviderSpec {
     pub auth_method: AuthMethod,
     /// Icon name the client resolves to its own drawable / SVG.
     pub icon_name: String,
-    /// Hex string like "#FBBC04" — the provider's brand accent. Used
+    /// Hex string like "#FBBC04": the provider's brand accent. Used
     /// to tint the card icon on the provider grid.
     pub brand_color: String,
     /// Markdown body for the walkthrough screen. May contain links.

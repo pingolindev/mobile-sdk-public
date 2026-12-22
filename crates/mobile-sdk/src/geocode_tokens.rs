@@ -79,7 +79,7 @@ pub struct GeocodeBlindResult {
     /// base64 `BlindedElement`s, one per requested credit, to POST to the server.
     pub blinded: Vec<String>,
     /// base64 opaque client states, index-paired with `blinded`. Opaque to the
-    /// caller — pass them straight back into `geocode_finalize_tokens`.
+    /// caller: pass them straight back into `geocode_finalize_tokens`.
     pub states: Vec<String>,
 }
 
@@ -93,7 +93,7 @@ impl std::fmt::Debug for GeocodeBlindResult {
     }
 }
 
-/// A finalized, spendable geocode token — the `(nonce, W)` pair the session-less
+/// A finalized, spendable geocode token: the `(nonce, W)` pair the session-less
 /// `POST /geocode/reverse` route takes in its `token` field. On the wire `W` is
 /// named `evaluated_b64`, so callers rename this field when serializing.
 #[derive(Clone, uniffi::Record)]
@@ -175,7 +175,7 @@ pub fn geocode_blind_tokens(count: u32) -> GeocodeBlindResult {
 /// length; `public_key` is the base64 ristretto255 issuance key the client
 /// pinned. Returns one `GeocodeToken` per credit, in order.
 ///
-/// SECURITY CONTRACT — the caller MUST pin `public_key`. Verifying the DLEQ
+/// SECURITY CONTRACT: the caller MUST pin `public_key`. Verifying the DLEQ
 /// proofs buys the anti-deanonymization property (the server cannot link a
 /// redeemed token back to its issuance session) ONLY when the client
 /// pins/hardcodes ONE known ristretto255 issuance key and always passes that
@@ -186,8 +186,8 @@ pub fn geocode_blind_tokens(count: u32) -> GeocodeBlindResult {
 /// `public_key` as a build-time constant (or a value pinned out-of-band), never
 /// as a value read from the issuance response.
 ///
-/// Errors (never panics) on any length mismatch, malformed base64/element, or —
-/// critically — a DLEQ proof that fails to verify (a proof under a different key
+/// Errors (never panics) on any length mismatch, malformed base64/element, or,
+/// critically, a DLEQ proof that fails to verify (a proof under a different key
 /// yields `SignatureInvalid`).
 #[uniffi::export]
 pub fn geocode_finalize_tokens(

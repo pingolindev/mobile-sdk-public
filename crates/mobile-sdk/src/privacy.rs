@@ -183,7 +183,7 @@ pub struct BatchedLocation {
     pub user_pseudonym: String,
     /// Device pseudonym (derived from circle key)
     pub device_pseudonym: String,
-    /// Circle ID — plaintext on the wire. The server learns which circle a row
+    /// Circle ID: plaintext on the wire. The server learns which circle a row
     /// belongs to; the pseudonyms and payload hide who and where.
     pub circle_id: String,
     /// Bucketed timestamp, Unix epoch milliseconds (see `bucket_timestamp`).
@@ -546,7 +546,7 @@ impl SharingManager {
     /// Get sharing settings for a circle.
     ///
     /// SECURITY: an unknown circle resolves to the DEFAULT, which is `Paused`
-    /// (the most private mode) — not exact. This map has no persistence, so it is
+    /// (the most private mode), not exact. This map has no persistence, so it is
     /// empty on every cold start; a caller that has not hydrated it yet must not
     /// be told the user opted into precise sharing. Use `has_circle_settings` to
     /// distinguish "not loaded yet" from "the user really did pause".
@@ -563,8 +563,8 @@ impl SharingManager {
     ///
     /// `get_circle_settings` deliberately cannot distinguish an unhydrated circle
     /// from a genuinely paused one (both report `Paused`, the safe default), so
-    /// callers that need to tell them apart — e.g. to decide whether to fetch
-    /// settings before uploading — ask here first.
+    /// callers that need to tell them apart (e.g. to decide whether to fetch
+    /// settings before uploading) ask here first.
     pub fn has_circle_settings(&self, circle_id: String) -> bool {
         self.settings
             .read()

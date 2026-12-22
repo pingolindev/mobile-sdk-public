@@ -103,7 +103,7 @@ pub trait BoundaryMonitorCallback: Send + Sync {
     fn on_error(&self, error: String);
 
     /// Called to request that a crossing be reported to the server. The SDK has
-    /// no reporting entry point of its own — the platform owns that HTTP call,
+    /// no reporting entry point of its own; the platform owns that HTTP call,
     /// so a platform that ignores this callback silently reports nothing.
     fn on_request_report_crossing(
         &self,
@@ -388,7 +388,7 @@ impl BoundaryMonitor {
     /// Check this device's own location against every loaded place.
     ///
     /// Delegates to the underlying `BoundaryChecker`, so the exit margin, the
-    /// accuracy gate and first-observation priming described there apply here —
+    /// accuracy gate and first-observation priming described there apply here,
     /// but not to `process_member_location`, which has its own simpler detector.
     ///
     /// `accuracy_meters` is optional and defaults to `None` (unknown, and so

@@ -115,7 +115,7 @@ pub struct Location {
 /// was cryptographically verified (AAD-v3 sender-binding).
 ///
 /// `sender_verified` is true ONLY when the ciphertext's AEAD tag validated under
-/// the caller's `claimed_pseudonym` — proving a malicious server did NOT relabel
+/// the caller's `claimed_pseudonym`, proving a malicious server did NOT relabel
 /// member A's ciphertext under member B's user pseudonym. false means the value
 /// decrypted through the legacy (unbound v2/v1) fallback: still authentic circle
 /// data, but the sender attribution is server-asserted, not cryptographically
@@ -461,12 +461,12 @@ pub struct KeyRotationBundle {
     ///
     /// Load-bearing, not an optimisation: without this link every rotation
     /// orphans everything sealed under earlier versions for anyone who does not
-    /// already hold those keys — every web client, every fresh or reinstalled
+    /// already hold those keys: every web client, every fresh or reinstalled
     /// install, and every member who joins later. They could not even decrypt
     /// the circle name ("decryption failed with all key versions"), while the
     /// device that rotated reads it fine from keys it still holds locally.
     ///
-    /// None only when there is no outgoing key to seal — a rotation of a circle
+    /// None only when there is no outgoing key to seal: a rotation of a circle
     /// whose current key this device does not hold.
     pub key_chain_link: Option<KeyChainLinkData>,
 }
@@ -557,10 +557,10 @@ pub struct StoredKeyData {
     /// emit empty `wrap_signature` strings.
     #[serde(default)]
     pub signing_private_key_b64: Option<String>,
-    /// The account's post-quantum root (base64, 32 bytes; docs
-    /// security/post-quantum.md, section 4), derived from the master key at
-    /// sign-in. `None` on installs predating it and on an app that does not
-    /// store it yet: that device gets it at its next sign-in.
+    /// The account's post-quantum root (base64, 32 bytes), derived from the
+    /// master key at sign-in. `None` on installs predating it and on an app
+    /// that does not store it yet: that device gets it at its next
+    /// sign-in.
     #[serde(default)]
     #[uniffi(default = None)]
     pub pq_root_b64: Option<String>,
@@ -574,7 +574,7 @@ pub struct KemKeyPublication {
     pub kem_key_signature: String,
 }
 
-/// The body of `PUT /api/v1/auth/mldsa-key` (post-quantum signatures, PQ-4):
+/// The body of `PUT /api/v1/auth/mldsa-key` (post-quantum signatures):
 /// the account's ML-DSA-65 public key and the account statement's two
 /// signatures, by the account's signing key (Ed25519) and by the ML-DSA key,
 /// base64 (STANDARD) all three.
@@ -602,7 +602,7 @@ redacted_display_via_debug!(KeyPair, SigningKeyPair, StoredKeyData);
 
 /// TOFU-pinned record of a member's public keys for a specific circle.
 ///
-/// Stored locally only — the server never sees pinned keys. On first sight of a member's
+/// Stored locally only: the server never sees pinned keys. On first sight of a member's
 /// keys the SDK records them; subsequent sightings are compared. A divergence forces
 /// the user to explicitly approve via `approve_member_key_change` before the new keys
 /// are accepted.
@@ -620,14 +620,14 @@ pub struct PinRecord {
     pub user_approved_change_at: Option<i64>,
     /// Hex-encoded ML-DSA-65 public key (3904 chars / 1952 bytes), pinned beside the two
     /// classical keys once the member's account statement verified under the pinned signing key
-    /// (post-quantum signatures, PQ-4; docs security/post-quantum.md 7a). None until then, and
-    /// again after an approved classical key change: the new identity's key is pinned from its
-    /// own statement. Absent in stores written before it, and dropped by builds that predate it.
+    /// (post-quantum signatures). None until then, and again after an approved classical key
+    /// change: the new identity's key is pinned from its own statement. Absent in stores written
+    /// before it, and dropped by builds that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[uniffi(default = None)]
     pub mldsa_pubkey_hex: Option<String>,
     /// Hex-encoded X-Wing public key (2432 chars / 1216 bytes) that the same account statement
-    /// named, which both its halves vouch for (PQ-4, the account's key statements): pinned and
+    /// named, which both its halves vouch for (the account's key statements): pinned and
     /// cleared with `mldsa_pubkey_hex`. A seal goes only to this key once it is pinned; the
     /// member's KEM statement (Ed25519 alone) vouches for a key only while none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -635,7 +635,7 @@ pub struct PinRecord {
     pub kem_pubkey_hex: Option<String>,
 }
 
-/// What `pin_member_mldsa_key` did with a member's ML-DSA key (post-quantum signatures, PQ-4).
+/// What `pin_member_mldsa_key` did with a member's ML-DSA key (post-quantum signatures).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MlDsaPinState {
     /// No ML-DSA key was pinned for the member: this one is, beside their classical keys.
@@ -648,12 +648,44 @@ pub enum MlDsaPinState {
     Changed,
 }
 
+/// What this device has kept about an identity's post-quantum-only statement (D8; docs
+/// security/post-quantum.md, section 10d).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PqOnlyKept {
+    /// This device verified the identity's statement and kept it.
+    Kept,
+    /// Nothing kept for this identity: this device has verified no statement of it.
+    None,
+    /// Something is kept that does not read, or the key store cannot be read: this device
+    /// cannot say. Never to be taken as `None`.
+    Unreadable,
+}
+
+/// What `keep_member_pq_only` and `keep_own_pq_only` did with a served statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PqOnlyKeep {
+    /// Verified and kept now.
+    Kept,
+    /// Verified, and kept before with the same keys.
+    Already,
+    /// Verified, but kept before with OTHER keys for the same account and signing key: the
+    /// first stays.
+    Conflict,
+    /// The account is not pinned here with an X-Wing and an ML-DSA key (pin those first), or
+    /// this device does not hold the keys to check its own.
+    NotPinned,
+    /// The statement does not verify under the keys pinned.
+    NotVerified,
+    /// What is kept for this identity does not read: nothing was written.
+    Unreadable,
+}
+
 /// State returned by `pin_member_keys` describing the outcome.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, uniffi::Enum)]
 pub enum PinState {
-    /// First time any keys are seen for this (circle, user) — pin recorded.
+    /// First time any keys are seen for this (circle, user): pin recorded.
     NewPinning,
-    /// Both keys match the existing pin — `last_verified_at` was bumped.
+    /// Both keys match the existing pin: `last_verified_at` was bumped.
     Matched,
     /// Sharing key differs from the pin (signing matches). User approval required.
     ChangedSharing,
@@ -712,7 +744,7 @@ pub enum PersonalKeyVerdict {
 /// server's PUBLISHED copy (see `check_published_personal_copy`). Only
 /// `CannotOpen` and `Unsigned` may lead to a republish or a signature,
 /// and never of a key taken on trust.
-/// Rule 5 for the personal copy (docs security/post-quantum.md 5c): what to send so that one of
+/// Retiring the classical copy of the personal key: what to send so that one of
 /// this account's own personal copies, the stored one or a retired one as served, loses its
 /// classical wrap (`POST /api/v1/users/me/self-key/seal-alone`, the copy named by its wrap's
 /// sha256). `Drop`: its seal opens to the key its wrap opens to and carries this account's own
@@ -768,15 +800,15 @@ pub struct PublishablePersonalKey {
     pub wrap_signature: String,
     /// The account's pseudonym under exactly this key.
     pub user_pseudonym: String,
-    /// Post-quantum (slice 2): the same key sealed to this account's own X-Wing key under
+    /// Post-quantum: the same key sealed to this account's own X-Wing key under
     /// `pingolin.personal_key_copy.xwing.v1`, and the account's signature over the seal (hex),
     /// to publish beside the wrap as `pq_wrap` / `pq_wrap_signature`. None without the root.
     #[uniffi(default = None)]
     pub pq_wrap_hex: Option<String>,
     #[uniffi(default = None)]
     pub pq_wrap_signature_hex: Option<String>,
-    /// PQ-4 (docs security/post-quantum.md 7a): that signature's ML-DSA half, by the account's
-    /// ML-DSA key over the same digest, to publish as `pq_wrap_signature_mldsa`. None without one.
+    /// That signature's ML-DSA half, by the account's ML-DSA key over the same digest, to
+    /// publish as `pq_wrap_signature_mldsa`. None without one.
     #[uniffi(default = None)]
     pub pq_wrap_signature_mldsa_hex: Option<String>,
 }

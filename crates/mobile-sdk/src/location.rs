@@ -321,7 +321,7 @@ impl LocationManager {
     }
 
     /// Swap in a refreshed JWT. The upload task re-reads the token before
-    /// every RPC, so this takes effect on the NEXT queued location — no
+    /// every RPC, so this takes effect on the NEXT queued location: no
     /// `stop_streaming` + `start_streaming` cycle is needed. Uploads already
     /// in flight keep the token they were issued with.
     pub fn update_token(&self, jwt_token: String) {
@@ -387,7 +387,7 @@ impl LocationManager {
         *self.is_streaming.lock().unwrap_or_else(|e| e.into_inner()) = false;
     }
 
-    /// Queue one location update for upload. Requires an active stream —
+    /// Queue one location update for upload. Requires an active stream:
     /// there is no non-streaming path, so this errors if `start_streaming`
     /// has not been called.
     ///
@@ -398,7 +398,7 @@ impl LocationManager {
     ///
     /// `location_key_id` MUST be the `key_id` returned alongside the ciphertext
     /// by whichever `CryptoManager::encrypt_location*` call produced
-    /// `encrypted_location` — pass `SessionEncryptedData.key_id` verbatim, or
+    /// `encrypted_location`: pass `SessionEncryptedData.key_id` verbatim, or
     /// `None` when the payload was sealed with a plain circle-key encrypt that
     /// returns no id.
     ///
@@ -406,10 +406,10 @@ impl LocationManager {
     /// infers: only the caller knows which key it actually used. Asking
     /// `get_sender_session_key_id()` here would mislabel a payload whenever the
     /// caller had fallen back to a circle-key encrypt, which is worse than no
-    /// id at all — the reader would route to session decryption and fail.
+    /// id at all: the reader would route to session decryption and fail.
     ///
     /// Dropping this value makes session-key-encrypted locations permanently
-    /// unreadable — the ciphertext ships fine while the id that selects its
+    /// unreadable: the ciphertext ships fine while the id that selects its
     /// key never leaves the device. See `payload_blob`.
     pub fn send_location(
         &self,
@@ -427,8 +427,8 @@ impl LocationManager {
     ///
     /// Send this when the device took a fix at its normal cadence and found it
     /// has NOT moved far enough for the position to be worth keeping. The fix
-    /// still travels — fully encrypted, with a fresh encrypted timestamp and
-    /// today's day bucket — because "this phone is alive and could have sent a
+    /// still travels (fully encrypted, with a fresh encrypted timestamp and
+    /// today's day bucket) because "this phone is alive and could have sent a
     /// position" is exactly what the green dot and the inactivity alerts mean.
     /// A phone that stops calling either of these at all is inactive; a live
     /// phone that is simply not moving is not.
@@ -472,7 +472,7 @@ impl LocationManager {
     /// `encrypted_location` ciphertext goes to every target, accompanied by
     /// the msg_key wrapped (hex-encoded) for this target alone. Pass the nil
     /// UUID as `circle_id` for self-tracking. `device_id` is the real id, not
-    /// a pseudonym — the server validates device ownership against it.
+    /// a pseudonym; the server validates device ownership against it.
     pub fn send_envelope_location(
         &self,
         device_id: String,
@@ -492,8 +492,8 @@ impl LocationManager {
     /// only" semantics.
     ///
     /// This exists because BOTH shipping apps take the envelope path for their
-    /// real sends — track-android's `LocationHeartbeatWorker` calls
-    /// `sendEnvelopeLocation`, and so does iOS's `SDKLocationStreamer` — so a
+    /// real sends (track-android's `LocationHeartbeatWorker` calls
+    /// `sendEnvelopeLocation`, and so does iOS's `SDKLocationStreamer`), so a
     /// liveness refresh that only existed on the plain path could not actually
     /// be sent by either of them. One call per target, exactly as with an
     /// ordinary envelope send.
@@ -564,7 +564,7 @@ impl LocationManager {
 
     /// The callback fires when the server rejects a location update (e.g. the
     /// device is not owned by this user) or the gRPC call fails fatally.
-    /// Platform code implements `StreamErrorCallback` to react — typically by
+    /// Platform code implements `StreamErrorCallback` to react, typically by
     /// re-registering the device.
     pub fn set_error_callback(&self, callback: Box<dyn StreamErrorCallback>) {
         tracing::info!("Registering stream error callback");
@@ -658,8 +658,8 @@ impl LocationManager {
         ))
     }
 
-    /// Shared body of the two envelope sends — see `queue_location` for why
-    /// they are one function.
+    /// Shared body of the two envelope sends (see `queue_location` for why
+    /// they are one function).
     fn queue_envelope_location(
         &self,
         device_id: String,
@@ -1269,7 +1269,7 @@ pub trait LocationCallback: Send + Sync {
 pub trait StreamErrorCallback: Send + Sync {
     /// One location will never be stored, and the SDK has stopped trying.
     ///
-    /// This fires once per lost fix, at the point the SDK gives up — NOT once
+    /// This fires once per lost fix, at the point the SDK gives up, NOT once
     /// per refusal. Rejections the server can recover from (rate limiting,
     /// storage backpressure, the server's ordering check failing closed while
     /// its store is briefly unavailable) are re-sent inside the SDK and never
@@ -1303,9 +1303,9 @@ impl BackgroundLocationService {
     }
 
     /// Always returns `false` ("not yet granted"). The SDK cannot drive the
-    /// permission UI, so the platform layer owns the request — Android asks
+    /// permission UI, so the platform layer owns the request (Android asks
     /// for ACCESS_FINE_LOCATION plus ACCESS_BACKGROUND_LOCATION, iOS for
-    /// kCLAuthorizationStatusAuthorizedAlways — and reports the outcome
+    /// kCLAuthorizationStatusAuthorizedAlways) and reports the outcome
     /// through `LocationCallback::on_permission_changed`.
     pub fn request_permissions(&self) -> Result<bool, MobileError> {
         tracing::info!("Requesting location permissions");
@@ -1322,8 +1322,8 @@ impl BackgroundLocationService {
     }
 
     /// Flags the service as tracking; the platform layer starts the native
-    /// updates — a foreground service with a notification on Android,
-    /// significant-change or continuous updates on iOS — and feeds them back
+    /// updates (a foreground service with a notification on Android,
+    /// significant-change or continuous updates on iOS) and feeds them back
     /// through `on_location_update`.
     pub fn start_tracking(&self, interval_seconds: i32) -> Result<(), MobileError> {
         if self.callback.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
@@ -1352,7 +1352,7 @@ impl BackgroundLocationService {
     }
 
     /// Entry point for platform code to hand a fresh fix to the SDK. It is
-    /// only forwarded to the registered `LocationCallback` — encryption and
+    /// only forwarded to the registered `LocationCallback`; encryption and
     /// upload happen in `LocationManager`, driven by whoever owns that
     /// callback, not here.
     pub fn on_location_update(&self, location: Location) {
@@ -2335,6 +2335,56 @@ mod tests {
 
             drop(tx);
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), loop_task).await;
+        });
+    }
+
+    /// What the upload channel offers in its TLS ClientHello, read off the
+    /// wire by a listener that never answers. tonic builds its own TLS
+    /// config, so nothing but the bytes it sends shows which provider it
+    /// took. The first group is the one a ClientHello carries a key share
+    /// for: if it stops being the hybrid, every location upload goes back
+    /// to classical X25519, as it does when tonic runs on `ring`.
+    #[test]
+    fn uploads_lead_with_the_post_quantum_hybrid() {
+        let rt = test_runtime();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("local address").port();
+            let offered = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut acceptor = rustls::server::Acceptor::default();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.expect("read");
+                    assert!(n > 0, "the client hung up before a whole ClientHello");
+                    let mut bytes = &buf[..n];
+                    while !bytes.is_empty() {
+                        acceptor.read_tls(&mut bytes).expect("TLS bytes");
+                    }
+                    if let Some(accepted) = acceptor.accept().map_err(|(e, _)| e).expect("a ClientHello") {
+                        return accepted.client_hello().named_groups().map(|groups| groups.to_vec());
+                    }
+                }
+            });
+
+            let channel = build_ingest_channel(&format!("https://127.0.0.1:{port}")).expect("channel");
+            let mut client = LocationIngestClient::new(channel);
+            // The listener never finishes the handshake: the call only has to make the channel dial.
+            let dial = tokio::spawn(async move {
+                let _ = client.send_location(Request::new(LocationUpdate::default())).await;
+            });
+            let groups = tokio::time::timeout(std::time::Duration::from_secs(30), offered)
+                .await
+                .expect("a ClientHello within 30 s")
+                .expect("the listener")
+                .expect("the ClientHello names its groups");
+            dial.abort();
+            assert_eq!(
+                groups.first(),
+                Some(&rustls::NamedGroup::X25519MLKEM768),
+                "the upload channel offered {groups:?}"
+            );
         });
     }
 }

@@ -154,9 +154,9 @@ pub struct SignedMembershipStatement {
     /// Ed25519 signature (64 bytes), hex.
     pub signature_hex: String,
     pub statement: MembershipStatement,
-    /// PQ-4 (docs security/post-quantum.md 7a): the ML-DSA half of the signature (3309 bytes),
-    /// hex, by this account's ML-DSA key over the same digest; None without the root. Sent as the
-    /// request's `statement_signature_mldsa`.
+    /// The ML-DSA half of the signature (3309 bytes), hex, by this account's ML-DSA key over
+    /// the same digest; None without the root. Sent as the request's
+    /// `statement_signature_mldsa`.
     #[uniffi(default = None)]
     pub signature_mldsa_hex: Option<String>,
 }
@@ -402,11 +402,14 @@ impl CryptoManager {
         let (bytes, normalized) = encode_statement(&statement)?;
         let digest = statement_digest(&bytes);
         let signature = self.sign_with_identity_key(&digest)?;
+        // An account held to pairs signs a statement as a
+        // pair or not at all.
+        let signature_mldsa_hex = self.pair_half(&digest)?;
         Ok(SignedMembershipStatement {
             statement_hex: hex::encode(&bytes),
             signature_hex: hex::encode(signature),
             statement: normalized,
-            signature_mldsa_hex: self.sign_with_mldsa_key(&digest),
+            signature_mldsa_hex,
         })
     }
 
@@ -517,20 +520,22 @@ impl CryptoManager {
         Ok(OwnStatementSigner::NotOurs)
     }
 
-    /// Verify a statement's signature under `signer_signing_public_key_hex` —
+    /// Verify a statement's signature under `signer_signing_public_key_hex`:
     /// pass the signer's PINNED key, never a key the server supplied next to
     /// the statement. `Ok(true)` valid, `Ok(false)` a well-formed statement
     /// whose signature does not verify, `Err` a malformed statement, signature
     /// or key. Expiry is not checked here: an accepted invitation stays the
     /// member's proof after its 7 days; the server refuses expired accepts.
     ///
-    /// PQ-4: `signature_mldsa_hex`, the signature's ML-DSA half as served, is checked under the
+    /// `signature_mldsa_hex`, the signature's ML-DSA half as served, is checked under the
     /// ML-DSA key pinned on this device for the statement's signer in the statement's circle
     /// (`pinned_mldsa_key_with`: only while that pin's signing key is the one the Ed25519 signature
     /// verified under), or, for this account's own statement, its own; a half that does not
     /// verify there is `Ok(false)`. With no half, or no ML-DSA key known for the signer, the
     /// Ed25519 signature decides, as before.
     #[uniffi::method(default(signature_mldsa_hex = None))]
+    // (The doc comment above is part of the bindings' checksum and stays as built. It
+    // leaves out one case: from a signer held to pairs, only a pair is `Ok(true)`.)
     pub fn verify_membership_statement(
         &self,
         statement_hex: String,
@@ -549,18 +554,24 @@ impl CryptoManager {
         if verifying_key.verify_strict(&digest, &Signature::from_bytes(&signature)).is_err() {
             return Ok(false);
         }
-        let Some(half) = signature_mldsa_hex.filter(|h| !h.trim().is_empty()) else {
-            return Ok(true);
-        };
+        let half = signature_mldsa_hex.filter(|h| !h.trim().is_empty());
         let own = self.signing_public_key_hex().ok().is_some_and(|own| own.eq_ignore_ascii_case(&hex::encode(key)));
-        let mldsa_key = if own {
-            self.own_mldsa_public_key()
+        // A signer held to pairs (this account by its own kept statement, another by
+        // theirs) signs a statement only as a pair, checked under the ML-DSA key
+        // kept with their statement.
+        let (mldsa_key, held) = if own {
+            (self.own_mldsa_public_key(), self.own_held_to_pairs())
         } else {
-            self.pinned_mldsa_key_with(&parsed.circle_id, &parsed.signer_user_id, &hex::encode(key))
+            match self.held_member_key(&parsed.circle_id, &parsed.signer_user_id, &hex::encode(key), None) {
+                Some(kept) => (kept, true),
+                None => (self.pinned_mldsa_key_with(&parsed.circle_id, &parsed.signer_user_id, &hex::encode(key)), false),
+            }
         };
-        Ok(match mldsa_key {
-            Some(mldsa_key) => hex::decode(half.trim()).map_or(false, |half| mldsa_key.verify(&digest, &half)),
-            None => true,
+        Ok(match (half, mldsa_key) {
+            (Some(half), Some(mldsa_key)) => hex::decode(half.trim()).map_or(false, |half| mldsa_key.verify(&digest, &half)),
+            // No half, or no ML-DSA key to check one under: the Ed25519 signature decides,
+            // except from a signer held to pairs.
+            _ => !held,
         })
     }
 

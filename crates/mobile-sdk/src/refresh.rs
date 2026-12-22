@@ -192,8 +192,8 @@ pub enum RecordProblem {
 pub struct SignedRefreshRecord {
     pub record_hex: String,
     pub signature_hex: String,
-    /// PQ-4 (docs security/post-quantum.md 7a): the signature's ML-DSA half, hex, as served or as
-    /// this device signed it; None from a signer that made none.
+    /// The signature's ML-DSA half, hex, as served or as this device signed it; None from a
+    /// signer that made none.
     #[uniffi(default = None)]
     pub signature_mldsa_hex: Option<String>,
 }
@@ -205,7 +205,7 @@ pub struct SignedRefreshRecord {
 pub struct HeldStatement {
     pub statement_hex: String,
     pub signature_hex: String,
-    /// PQ-4: the signature's ML-DSA half, hex, as served; None from a signer that made none.
+    /// The signature's ML-DSA half, hex, as served; None from a signer that made none.
     #[uniffi(default = None)]
     pub signature_mldsa_hex: Option<String>,
 }
@@ -249,7 +249,7 @@ pub struct RecordMember {
 pub struct SignedCircleHead {
     pub head_hex: String,
     pub signature_hex: String,
-    /// PQ-4: the signature's ML-DSA half, hex, as served or as this device signed it; None from a
+    /// The signature's ML-DSA half, hex, as served or as this device signed it; None from a
     /// signer that made none.
     #[uniffi(default = None)]
     pub signature_mldsa_hex: Option<String>,
@@ -1679,6 +1679,12 @@ pub(crate) struct Member {
     /// Served records whose Ed25519 signature verifies under their signing key and whose
     /// ML-DSA half verifies under `mldsa`: this signer writes pairs (`CircleChain::pairs_from`).
     pub paired_records: HashSet<[u8; 64]>,
+    /// Held to pairs. A post-quantum-only statement of this member is kept on this device
+    /// (in its own row: its own), and `mldsa` is then the key kept with it. Their
+    /// statements and heads count only as pairs (`half_counts`), and a record of theirs
+    /// that is no pair only where their own paired head vouches for it
+    /// (`refuse_unvouched_records`).
+    pub held: bool,
 }
 
 /// A signature's ML-DSA half as served: None when absent (or empty); a half that is not
@@ -1694,6 +1700,111 @@ fn half_stands(digest: &[u8], half: Option<&[u8]>, key: Option<&pingolin_crypto:
     match (half, key) {
         (Some(half), Some(key)) => key.verify(digest, half),
         _ => true,
+    }
+}
+
+/// `half_stands`, and for a signer held to pairs (`Member::held`) one rule more: their
+/// signature counts only with a half that verifies under the ML-DSA key kept for them. No
+/// half, or no key to check it under, is then no signature.
+fn half_counts(digest: &[u8], half: Option<&[u8]>, key: Option<&pingolin_crypto::pq_sig::MlDsaPublicKey>, held: bool) -> bool {
+    if held {
+        matches!((half, key), (Some(half), Some(key)) if key.verify(digest, half))
+    } else {
+        half_stands(digest, half, key)
+    }
+}
+
+/// A member's head as served, read and checked under the keys this device has for them: its
+/// Ed25519 signature under their signing key, its ML-DSA half as `half_counts` asks. None: not
+/// a head of theirs. The caller checks the circle and the account it names.
+fn member_head(member: &Member, signed: &SignedCircleHead) -> Option<Head> {
+    let bytes = hex::decode(&signed.head_hex).ok()?;
+    let head = Head::decode(&bytes).ok()?;
+    let bytes: [u8; 69] = bytes.try_into().ok()?;
+    let signature = <[u8; 64]>::try_from(hex::decode(&signed.signature_hex).ok()?.as_slice()).ok()?;
+    let digest = Head::digest(&bytes);
+    VerifyingKey::from_bytes(&member.signing).ok()?.verify_strict(&digest, &Signature::from_bytes(&signature)).ok()?;
+    let half = served_half(signed.signature_mldsa_hex.as_deref());
+    half_counts(&digest, half.as_deref(), member.mldsa.as_ref(), member.held).then_some(head)
+}
+
+/// Whether `head` vouches for the served record at `version` (history is ancestry): the
+/// head is at or above it on the chain as served, its chain value is that of the record
+/// served at its version, and each record from there down to `version` links the one
+/// before it. A format-2 link names the whole record before (its signature and key tag
+/// with it); a format-1 link names its body alone, so what is vouched for below one is
+/// what the record says, not its key tag. A record that is not served, or a link that does
+/// not hold, is no ancestry: the chain waits.
+fn head_vouches(served: &BTreeMap<u32, (WireRecord, [u8; 64])>, head: &Head, version: u32) -> bool {
+    if head.version < version {
+        return false;
+    }
+    let Some((top, top_signature)) = served.get(&head.version) else { return false };
+    let top_value = match head.format {
+        RecordFormat::V2 => top.wire_chain(top_signature),
+        RecordFormat::V1 => top.chain(),
+    };
+    if top_value != head.chain {
+        return false;
+    }
+    let mut current = top;
+    while current.body.version > version {
+        // Versions only go down along the links: a record that names one at or above its own
+        // is no link (and would never end).
+        if current.body.prev_version >= current.body.version {
+            return false;
+        }
+        let Some((before, before_signature)) = served.get(&current.body.prev_version) else { return false };
+        let named = match current.body.format {
+            RecordFormat::V2 => before.wire_chain(before_signature),
+            RecordFormat::V1 => before.chain(),
+        };
+        if named != current.body.prev_chain {
+            return false;
+        }
+        current = before;
+    }
+    current.body.version == version
+}
+
+/// The rule for the records of members held to pairs. A record of theirs counts when its
+/// ML-DSA half verified under the key kept for them (`refuse_failing_half`). One that is
+/// no pair (no half, or none this device can check) counts only where one of their own
+/// paired heads vouches for it (`head_vouches`): it was signed before their statement,
+/// and their head is their word for everything under it. Any other is not signed by them,
+/// as a record whose half fails: the chain waits at it, never an alarm and never a
+/// removal, until their head is served.
+///
+/// `passed`: this device's own head. Nothing at or below it is judged again. `heads`: each held
+/// member's heads, read with `member_head` (pairs only, for a held member), for this circle.
+fn refuse_unvouched_records(
+    members: &mut [Member],
+    served: &BTreeMap<u32, (WireRecord, [u8; 64])>,
+    alternatives: &BTreeMap<u32, Vec<(WireRecord, [u8; 64])>>,
+    heads: &HashMap<[u8; 16], Vec<Head>>,
+    passed: Option<u32>,
+) {
+    for member in members.iter_mut().filter(|m| m.held) {
+        let own_heads = heads.get(&member.uid).map(Vec::as_slice).unwrap_or(&[]);
+        let unpaired = |member: &Member, wire: &WireRecord, signature: &[u8; 64]| {
+            !member.paired_records.contains(signature)
+                && !member.refused_records.contains(signature)
+                && wire.signature_verifies(signature, &member.signing)
+        };
+        let mut refused = Vec::new();
+        for (version, (wire, signature)) in served.iter().filter(|(version, _)| passed.map_or(true, |p| **version > p)) {
+            if unpaired(member, wire, signature) && !own_heads.iter().any(|head| head_vouches(served, head, *version)) {
+                refused.push(*signature);
+            }
+        }
+        // A second record served for a version is a fork, and the walk above follows the first
+        // one only: nothing vouches for another.
+        for (wire, signature) in alternatives.values().flatten() {
+            if unpaired(member, wire, signature) {
+                refused.push(*signature);
+            }
+        }
+        member.refused_records.extend(refused);
     }
 }
 
@@ -1760,6 +1871,7 @@ impl Member {
             mldsa: None,
             refused_records: HashSet::new(),
             paired_records: HashSet::new(),
+            held: false,
         })
     }
 }
@@ -1910,7 +2022,7 @@ impl<'a> View<'a> {
         };
         let digest = statement_digest(&statement.bytes);
         key.verify_strict(&digest, &Signature::from_bytes(&statement.signature)).is_ok()
-            && half_stands(&digest, statement.signature_mldsa.as_deref(), signer.mldsa.as_ref())
+            && half_counts(&digest, statement.signature_mldsa.as_deref(), signer.mldsa.as_ref(), signer.held)
     }
 
     /// Whether `statement` is about `member`, with exactly their keys, in this circle.
@@ -3141,15 +3253,28 @@ impl CryptoManager {
     /// (from its root) for a row with its current keys, else the one pinned here for the member
     /// with the signing key the app gives (`pinned_mldsa_key_with`). None leaves their Ed25519
     /// signatures deciding.
+    ///
+    /// A member whose post-quantum-only statement is kept here for these keys is held
+    /// to pairs, under the ML-DSA key kept with it (`held_member_key`); this
+    /// account's own row when its own is.
     fn attach_mldsa_keys(&self, circle_id: &str, members: &mut [Member]) {
         let own = self.own_keys();
         let own_mldsa = own.and_then(|_| self.own_mldsa_public_key());
+        let own_held = own.is_some() && self.own_held_to_pairs();
         for member in members.iter_mut().filter(|m| !m.no_published_keys) {
-            member.mldsa = if own == Some((member.sharing, member.signing)) {
-                own_mldsa.clone()
-            } else {
-                self.pinned_mldsa_key_with(circle_id, &member.user_id, &hex::encode(member.signing))
-            };
+            if own == Some((member.sharing, member.signing)) {
+                member.mldsa = own_mldsa.clone();
+                member.held = own_held;
+                continue;
+            }
+            let (signing, sharing) = (hex::encode(member.signing), hex::encode(member.sharing));
+            match self.held_member_key(circle_id, &member.user_id, &signing, Some(&sharing)) {
+                Some(kept) => {
+                    member.mldsa = kept;
+                    member.held = true;
+                }
+                None => member.mldsa = self.pinned_mldsa_key_with(circle_id, &member.user_id, &signing),
+            }
         }
     }
 
@@ -3273,9 +3398,43 @@ impl CryptoManager {
                 .verify_strict(&Head::digest(&bytes), &Signature::from_bytes(&signature))
                 .ok()?;
             let half = served_half(signed.signature_mldsa_hex.as_deref());
-            half_stands(&Head::digest(&bytes), half.as_deref(), self.own_mldsa_public_key().as_ref()).then_some(())?;
+            // Once this account is held to pairs, its own head
+            // counts only as a pair.
+            half_counts(&Head::digest(&bytes), half.as_deref(), self.own_mldsa_public_key().as_ref(), self.own_held_to_pairs())
+                .then_some(())?;
             (head.circle_id == circle).then_some(head)
         });
+        // A record of a member held to pairs that is no pair counts only under that
+        // member's own paired head. Read before `refresh` is taken; nothing at or below
+        // this device's head is judged again.
+        if members.iter().any(|m| m.held) {
+            let own_keys = self.own_keys();
+            let mut heads: HashMap<[u8; 16], Vec<Head>> = HashMap::new();
+            for member in members.iter().filter(|m| m.held) {
+                let theirs = heads.entry(member.uid).or_default();
+                for served_head in member_heads {
+                    if uuid16("user_id", &served_head.user_id).ok() != Some(member.uid) {
+                        continue;
+                    }
+                    if let Some(head) = member_head(member, &served_head.head) {
+                        if head.circle_id == circle && head.user_id == member.uid {
+                            theirs.push(head);
+                        }
+                    }
+                }
+                // This account's own head, checked above, for its own row.
+                if own_keys == Some((member.sharing, member.signing)) {
+                    theirs.extend(own_head.iter().filter(|head| head.user_id == member.uid).cloned());
+                }
+            }
+            let passed = self
+                .refresh
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&CircleKey::of(&circle_id))
+                .and_then(|chain| chain.head.as_ref().map(|head| head.version));
+            refuse_unvouched_records(&mut members, &served, &alternatives, &heads, passed);
+        }
 
         {
             let mut chains = self.refresh.write().unwrap_or_else(|e| e.into_inner());
@@ -4310,20 +4469,8 @@ impl CryptoManager {
             if chain.facts.get(&code).map_or(false, |f| f.state == EntryState::Removed) || overlay.contains_key(&code) {
                 continue;
             }
-            let parsed = (|| {
-                let bytes = hex::decode(&member_head.head.head_hex).ok()?;
-                let head = Head::decode(&bytes).ok()?;
-                let bytes: [u8; 69] = bytes.try_into().ok()?;
-                let signature = <[u8; 64]>::try_from(hex::decode(&member_head.head.signature_hex).ok()?.as_slice()).ok()?;
-                VerifyingKey::from_bytes(&member.signing)
-                    .ok()?
-                    .verify_strict(&Head::digest(&bytes), &Signature::from_bytes(&signature))
-                    .ok()?;
-                let half = served_half(member_head.head.signature_mldsa_hex.as_deref());
-                half_stands(&Head::digest(&bytes), half.as_deref(), member.mldsa.as_ref()).then_some(())?;
-                Some(head)
-            })();
-            let Some(head) = parsed else { continue };
+            // Under their keys, and only as a pair from a member held to pairs.
+            let Some(head) = self::member_head(member, &member_head.head) else { continue };
             if &head.circle_id != circle || head.user_id != member.uid {
                 continue;
             }
@@ -4682,6 +4829,8 @@ impl CryptoManager {
         let issued_at = u64::try_from(now).map_err(|_| invalid("the clock is before 1970"))?;
         let mut new_key = Zeroizing::new([0u8; 32]);
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, new_key.as_mut());
+        // Read before `refresh` is taken (its lock order: the pins are never read under it).
+        let held_to_pairs = self.own_held_to_pairs();
 
         let mut chains = self.refresh.write().unwrap_or_else(|e| e.into_inner());
         let chain = chains.entry(CircleKey::of(&circle_id)).or_default();
@@ -4879,6 +5028,12 @@ impl CryptoManager {
         let link = seal_link(&new_key, &older, version, link_to)?;
         let anchor_key = (kind == RefreshRecordKind::Transition).then(|| older.as_slice());
         let (wire, signature) = self.sign_record(&body, &new_key, anchor_key, &own_signing)?;
+        // An account held to pairs signs a record as a pair or not at all: refused here, before
+        // the new key is taken as this device's own.
+        let record_half = self.sign_with_mldsa_key(&wire.signed_digest());
+        if record_half.is_none() && held_to_pairs {
+            return Err(CryptoManager::pair_not_made());
+        }
         if kind == RefreshRecordKind::Transition {
             chain.anchor = Some(anchor_check(&wire));
             chain.secret = Some(Zeroizing::new(*secret));
@@ -4899,7 +5054,7 @@ impl CryptoManager {
             refresh_record: SignedRefreshRecord {
                 record_hex: hex::encode(wire.to_bytes()),
                 signature_hex: hex::encode(signature),
-                signature_mldsa_hex: self.sign_with_mldsa_key(&wire.signed_digest()),
+                signature_mldsa_hex: record_half,
             },
         })
     }
@@ -4967,9 +5122,19 @@ impl CryptoManager {
                 return Err(e);
             }
         };
-        // The genesis signed as a pair when this device holds its root; then the rule that a
-        // seal needs its ML-DSA half holds for the circle from its first version.
-        let genesis_half = self.sign_with_mldsa_key(&wire.signed_digest());
+        // The genesis is signed as a pair when this device holds its root; seals of the circle's
+        // key then need their half from its first version (`pairs_from`). An account held to pairs
+        // signs it as a pair or not at all: nothing goes out, and the key made for it goes too.
+        let genesis_half = match self.pair_half(&wire.signed_digest()) {
+            Ok(half) => half,
+            Err(e) => {
+                self.forget_circle_keys(&circle_id);
+                if let Err(e) = self.persist_keys() {
+                    tracing::warn!("Failed to persist keys after dropping a circle whose genesis was not signed as a pair: {}", e);
+                }
+                return Err(e);
+            }
+        };
         {
             let mut chains = self.refresh.write().unwrap_or_else(|e| e.into_inner());
             let chain = chains.entry(CircleKey::of(&circle_id)).or_default();
@@ -5054,10 +5219,13 @@ impl CryptoManager {
         };
         let bytes = Head { format: RecordFormat::V2, circle_id: circle, user_id: user, version, chain: wire }.encode()?;
         let signature = self.sign_with_identity_key(&Head::digest(&bytes))?;
+        // An account held to pairs signs a head as a
+        // pair or not at all.
+        let signature_mldsa_hex = self.pair_half(&Head::digest(&bytes))?;
         Ok(SignedCircleHead {
             head_hex: hex::encode(bytes),
             signature_hex: hex::encode(signature),
-            signature_mldsa_hex: self.sign_with_mldsa_key(&Head::digest(&bytes)),
+            signature_mldsa_hex,
         })
     }
 }
@@ -5066,17 +5234,19 @@ impl CryptoManager {
 /// is `verify_circle_head`, with the ML-DSA half).
 #[cfg(test)]
 pub(crate) fn verify_head(head_hex: &str, signature_hex: &str, signing_public_key_hex: &str) -> Result<Option<CircleHead>, MobileError> {
-    verify_head_with(head_hex, signature_hex, signing_public_key_hex, None, None)
+    verify_head_with(head_hex, signature_hex, signing_public_key_hex, None, None, false)
 }
 
-/// `verify_head`, and the signature's ML-DSA half (`half_hex`) under `mldsa`: no half, or
-/// no key, leaves the Ed25519 half deciding.
+/// `verify_head`, and the signature's ML-DSA half (`half_hex`) under `mldsa`: no half, or no
+/// key, leaves the Ed25519 half deciding, unless the signer is held to pairs (`held`): then only
+/// a half that verifies under `mldsa` makes it a head.
 pub(crate) fn verify_head_with(
     head_hex: &str,
     signature_hex: &str,
     signing_public_key_hex: &str,
     half_hex: Option<&str>,
     mldsa: Option<&pingolin_crypto::pq_sig::MlDsaPublicKey>,
+    held: bool,
 ) -> Result<Option<CircleHead>, MobileError> {
     let bytes = hex::decode(head_hex).map_err(|_| MobileError::InvalidInput("head is not hex".into()))?;
     let head = Head::decode(&bytes)?;
@@ -5087,7 +5257,7 @@ pub(crate) fn verify_head_with(
     if key.verify_strict(&Head::digest(&bytes), &Signature::from_bytes(&signature)).is_err() {
         return Ok(None);
     }
-    if !half_stands(&Head::digest(&bytes), served_half(half_hex).as_deref(), mldsa) {
+    if !half_counts(&Head::digest(&bytes), served_half(half_hex).as_deref(), mldsa, held) {
         return Ok(None);
     }
     Ok(Some(CircleHead {
@@ -5359,7 +5529,7 @@ impl CryptoManager {
     /// the key this device confirms for that account). None: the signature
     /// does not verify. An error for malformed bytes.
     ///
-    /// PQ-4: `signature_mldsa_hex`, the signature's ML-DSA half as served, is checked under this
+    /// `signature_mldsa_hex`, the signature's ML-DSA half as served, is checked under this
     /// account's own ML-DSA key for its own head, else the one pinned for the head's account in
     /// the head's circle with that signing key (`pinned_mldsa_key_with`); none known, or no half,
     /// leaves the Ed25519 half deciding.
@@ -5371,21 +5541,27 @@ impl CryptoManager {
         signer_signing_public_key_hex: String,
         signature_mldsa_hex: Option<String>,
     ) -> Result<Option<CircleHead>, MobileError> {
-        let mldsa = signature_mldsa_hex.as_deref().filter(|h| !h.is_empty()).and_then(|_| {
+        // From an account held to pairs (this one by its own kept statement,
+        // another by theirs) a head counts only as a pair, under the ML-DSA key
+        // kept with the statement.
+        let (mldsa, held) = (|| {
             let head = Head::decode(&hex::decode(&head_hex).ok()?).ok()?;
             let own = self
                 .signing_public_key_hex()
                 .ok()
                 .is_some_and(|own| own.eq_ignore_ascii_case(&signer_signing_public_key_hex));
             if own {
-                self.own_mldsa_public_key()
-            } else {
-                let circle = uuid::Uuid::from_bytes(head.circle_id).hyphenated().to_string();
-                let user = uuid::Uuid::from_bytes(head.user_id).hyphenated().to_string();
-                self.pinned_mldsa_key_with(&circle, &user, &signer_signing_public_key_hex)
+                return Some((self.own_mldsa_public_key(), self.own_held_to_pairs()));
             }
-        });
-        verify_head_with(&head_hex, &signature_hex, &signer_signing_public_key_hex, signature_mldsa_hex.as_deref(), mldsa.as_ref())
+            let circle = uuid::Uuid::from_bytes(head.circle_id).hyphenated().to_string();
+            let user = uuid::Uuid::from_bytes(head.user_id).hyphenated().to_string();
+            Some(match self.held_member_key(&circle, &user, &signer_signing_public_key_hex, None) {
+                Some(kept) => (kept, true),
+                None => (self.pinned_mldsa_key_with(&circle, &user, &signer_signing_public_key_hex), false),
+            })
+        })()
+        .unwrap_or((None, false));
+        verify_head_with(&head_hex, &signature_hex, &signer_signing_public_key_hex, signature_mldsa_hex.as_deref(), mldsa.as_ref(), held)
     }
 }
 
@@ -7736,6 +7912,362 @@ mod tests {
         let mut not_hex = served.clone();
         not_hex[2].signature_mldsa_hex = Some("zz".into());
         assert_eq!(run(not_hex, true), as_bad_signature, "a half that is not hex verifies under no key");
+    }
+
+    /// `who`'s post-quantum-only statement for Track, kept on `device` as the apps keep it:
+    /// their ML-DSA key pinned from their key statement first (`pin_mldsa`), then the
+    /// statement verified under those pins.
+    fn keep_pq_only(device: &CryptoManager, circle: &str, who: &Acct, root: [u8; 32]) {
+        use pingolin_crypto::pq_sig::{account_pq_only_statement, derive_account_mldsa_secret, hybrid_sign, PqOnlyProduct};
+        pin_mldsa(device, circle, who, root);
+        let kem = pingolin_crypto::pq::derive_account_xwing_secret(&root).public_key();
+        let mldsa = derive_account_mldsa_secret(&root);
+        let statement =
+            account_pq_only_statement(PqOnlyProduct::Track, &who.uid16(), &who.sharing_pk(), &kem, &mldsa.public_key().unwrap());
+        let signing = pingolin_crypto::keys::Ed25519SecretKey::from_bytes(who.signing.to_bytes());
+        let pair = hybrid_sign(&signing, &mldsa, &statement).unwrap();
+        let kept = device.keep_member_pq_only(circle.to_string(), who.uid.clone(), hex::encode(pair.ed25519), hex::encode(pair.mldsa)).unwrap();
+        assert_eq!(kept, crate::types::PqOnlyKeep::Kept);
+    }
+
+    /// The ML-DSA half of a signature over `digest`, by the key `root` gives, hex.
+    fn half_by(root: [u8; 32], digest: &[u8]) -> String {
+        hex::encode(pingolin_crypto::pq_sig::derive_account_mldsa_secret(&root).sign(digest).unwrap())
+    }
+
+    /// `who`'s head at `version` of `h`, in `h`'s format, signed with their Ed25519 key and, with
+    /// `root`, as a pair. `chain`: another chain value than the record's, for a head on a fork.
+    fn head_at(who: &Acct, h: &History, version: u32, root: Option<[u8; 32]>, chain: Option<[u8; 32]>) -> MemberHead {
+        let (wire, signature) = &h.records[&version];
+        let value = match h.format {
+            RecordFormat::V2 => wire.wire_chain(signature),
+            RecordFormat::V1 => wire.chain(),
+        };
+        let head = Head { format: h.format, circle_id: circle16(), user_id: who.uid16(), version, chain: chain.unwrap_or(value) };
+        let bytes = head.encode().unwrap();
+        let digest = Head::digest(&bytes);
+        MemberHead {
+            user_id: who.uid.clone(),
+            head: SignedCircleHead {
+                head_hex: hex::encode(bytes),
+                signature_hex: hex::encode(who.signing.sign(&digest).to_bytes()),
+                signature_mldsa_hex: root.map(|root| half_by(root, &digest)),
+            },
+        }
+    }
+
+    /// A record of a member whose post-quantum-only statement is kept counts as a
+    /// pair, under the ML-DSA key kept with the statement; with no half it counts
+    /// only under that member's own paired head, at or above it on the chain as
+    /// served. Anything else waits at the record, as a signature that fails does:
+    /// never refused for good, never passed over. Nothing at or below the
+    /// device's own head is judged again.
+    #[test]
+    fn a_record_of_a_member_held_to_pairs_counts_as_a_pair_or_under_their_own_paired_head() {
+        use ChainRole::{Admin, Member, Owner};
+        use RecordVersionState::{Accepted, Waiting};
+        let c_root = [0x3cu8; 32];
+        let a_root = [0x3au8; 32];
+        for format in [RecordFormat::V2, RecordFormat::V1] {
+            // v1 and v2 are the owner's; v3 is the admin C's, v4 the owner's again.
+            let (a, b, c, d, at_v2) = four();
+            let members = four_members(&a, &b, &c, &d);
+            let everyone = |h: &History| rows(h, &[(&a, Included, Owner), (&b, Included, Member), (&c, Included, Admin), (&d, Included, Member)]);
+            let mut h = at_v2.clone();
+            h.format = format;
+            let v3 = everyone(&h);
+            h.rotate(RecordKind::Rotation, &c, v3, None);
+            let v4 = everyone(&h);
+            h.rotate(RecordKind::Rotation, &a, v4, None);
+            // B's device at v2, holding the keys of v3 and v4; `kept`: C's statement kept there.
+            let reader = |kept: bool| {
+                let (device, _) = device_at(&b, &a, &at_v2, &members, &[2]);
+                give(&device, &h, 3);
+                give(&device, &h, 4);
+                if kept {
+                    keep_pq_only(&device, CIRCLE, &c, c_root);
+                }
+                device
+            };
+            let judged = |device: &CryptoManager, records: &[SignedRefreshRecord], heads: &[MemberHead]| {
+                let report = device.import_refresh_records_at(CIRCLE, records, &h.links, &members, true, None, heads, NOW).unwrap();
+                (state_of_version(&report, 3), device.get_active_version(CIRCLE.into()).unwrap())
+            };
+            let served = h.signed();
+            let taken = ((Accepted, RecordProblem::None), 4);
+            let waits = ((Waiting, RecordProblem::Signature), 2);
+            let with_half = |root: [u8; 32]| {
+                let mut records = served.clone();
+                records[2].signature_mldsa_hex = Some(half_by(root, &h.records[&3].0.signed_digest()));
+                records
+            };
+
+            // Nothing kept for C: as before, whatever is served beside the record.
+            assert_eq!(judged(&reader(false), &served, &[]), taken, "{format:?}");
+            // Kept. With no half and no head of theirs the chain waits at v3.
+            assert_eq!(judged(&reader(true), &served, &[]), waits, "{format:?}: no half, no head");
+            // As a pair under the kept key it counts; a half by another key is a signature that fails.
+            assert_eq!(judged(&reader(true), &with_half(c_root), &[]), taken, "{format:?}: a pair");
+            assert_eq!(judged(&reader(true), &with_half([0x99; 32]), &[]), waits, "{format:?}: another key's half");
+            // No half, under C's own paired head: at the record, or above it.
+            assert_eq!(judged(&reader(true), &served, &[head_at(&c, &h, 3, Some(c_root), None)]), taken, "{format:?}: their paired head at it");
+            assert_eq!(judged(&reader(true), &served, &[head_at(&c, &h, 4, Some(c_root), None)]), taken, "{format:?}: their paired head above it");
+            // Not under a head that is no pair, one below the record, one on another chain, one
+            // whose half is another key's, or another member's paired head.
+            for (heads, why) in [
+                (vec![head_at(&c, &h, 4, None, None)], "a head with one half"),
+                (vec![head_at(&c, &h, 2, Some(c_root), None)], "a head below the record"),
+                (vec![head_at(&c, &h, 4, Some(c_root), Some([0x5f; 32]))], "a head on another chain"),
+                (vec![head_at(&c, &h, 4, Some([0x99; 32]), None)], "a head whose half is another key's"),
+                (vec![head_at(&a, &h, 4, Some(a_root), None)], "another member's head"),
+            ] {
+                assert_eq!(judged(&reader(true), &served, &heads), waits, "{format:?}: {why}");
+            }
+            // The wait ends when their head is served: the same device, asked again.
+            let device = reader(true);
+            assert_eq!(judged(&device, &served, &[]), waits);
+            assert_eq!(judged(&device, &served, &[head_at(&c, &h, 4, Some(c_root), None)]), taken, "{format:?}: judged again with their head");
+            // A device that passed v3 before it kept the statement does not go back.
+            let device = reader(false);
+            assert_eq!(judged(&device, &served, &[]), taken);
+            keep_pq_only(&device, CIRCLE, &c, c_root);
+            let again = device.import_refresh_records_at(CIRCLE, &served, &h.links, &members, true, None, &[], NOW).unwrap();
+            assert!(again.versions.iter().all(|row| row.state != Waiting), "{format:?}: nothing below its head is judged again: {:?}", again.versions);
+            assert_eq!(device.get_active_version(CIRCLE.into()).unwrap(), 4);
+        }
+    }
+
+    /// Ancestry: the head has to reach the record along the links as served. A record missing
+    /// between them, or a link that does not hold, is no ancestry.
+    #[test]
+    fn a_paired_head_vouches_only_along_the_links_as_served() {
+        use ChainRole::{Admin, Member, Owner};
+        let (a, b, c, d, mut h) = four();
+        let everyone = |h: &History| rows(h, &[(&a, Included, Owner), (&b, Included, Member), (&c, Included, Admin), (&d, Included, Member)]);
+        h.format = RecordFormat::V2;
+        for signer in [&c, &a, &a] {
+            let entries = everyone(&h);
+            h.rotate(RecordKind::Rotation, signer, entries, None);
+        }
+        // v3 is C's; v4 and v5 the owner's. C's head at v5.
+        let head = |version: u32, chain: Option<[u8; 32]>| {
+            let (wire, signature) = &h.records[&version];
+            Head { format: RecordFormat::V2, circle_id: circle16(), user_id: c.uid16(), version, chain: chain.unwrap_or(wire.wire_chain(signature)) }
+        };
+        let all = h.records.clone();
+        assert!(head_vouches(&all, &head(5, None), 3));
+        assert!(head_vouches(&all, &head(5, None), 5), "the record it is at");
+        assert!(head_vouches(&all, &head(3, None), 3));
+        assert!(!head_vouches(&all, &head(3, None), 4), "a head below the record");
+        assert!(!head_vouches(&all, &head(5, Some([7; 32])), 3), "another chain value");
+        // v4 not served: the head does not reach v3.
+        let mut gap = all.clone();
+        gap.remove(&4);
+        assert!(!head_vouches(&gap, &head(5, None), 3));
+        // Another v4 than the one v5 links (its signature changed): the link from v5 breaks.
+        let mut other = all.clone();
+        other.get_mut(&4).unwrap().1[3] ^= 1;
+        assert!(!head_vouches(&other, &head(5, None), 3));
+        // Another v3 than the one v4 links: v4 does not name it.
+        let mut forged = all.clone();
+        forged.get_mut(&3).unwrap().1[3] ^= 1;
+        assert!(!head_vouches(&forged, &head(5, None), 3), "a format-2 link names the record's signature too");
+        // A head in format 1 names the body alone: it is not the chain value of a format-2 head.
+        let v1_head = Head { format: RecordFormat::V1, ..head(5, None) };
+        assert!(!head_vouches(&all, &v1_head, 3));
+        let v1_head = Head { format: RecordFormat::V1, ..head(5, Some(all[&5].0.chain())) };
+        assert!(head_vouches(&all, &v1_head, 3), "the body's chain value, as a format-1 head signs it");
+    }
+
+    /// Statements and heads: from a member held to pairs an invitation counts only with a half
+    /// that verifies under the kept key, and so does their head.
+    #[test]
+    fn a_statement_and_a_head_of_a_member_held_to_pairs_count_only_as_pairs() {
+        use base64::Engine as _;
+        use RecordVersionState::Accepted;
+        let f = fixture();
+        let a_root = [0x55u8; 32];
+        // B's device, which confirms the owner and judges v2 by the owner's invitations. The
+        // owner's records are pairs here, so only the invitations are in question.
+        let paired_records = |h: &History| -> Vec<SignedRefreshRecord> {
+            h.records
+                .values()
+                .map(|(wire, signature)| SignedRefreshRecord {
+                    record_hex: hex::encode(wire.to_bytes()),
+                    signature_hex: hex::encode(signature),
+                    signature_mldsa_hex: Some(half_by(a_root, &wire.signed_digest())),
+                })
+                .collect()
+        };
+        let invitations = |halves: Option<[u8; 32]>| -> Vec<RecordMember> {
+            members_of(&f)
+                .into_iter()
+                .map(|m| {
+                    with(m, |m| {
+                        for held in &mut m.statements {
+                            held.signature_mldsa_hex = halves.map(|root| half_by(root, &statement_digest(&hex::decode(&held.statement_hex).unwrap())));
+                        }
+                    })
+                })
+                .collect()
+        };
+        let judged = |kept: bool, members: &[RecordMember]| {
+            let device = f.b.device();
+            device.import_pq_root(base64::engine::general_purpose::STANDARD.encode([0x5bu8; 32])).unwrap();
+            if kept {
+                keep_pq_only(&device, CIRCLE, &f.a, a_root);
+            }
+            // At the genesis first: v2 is then judged above the device's head, by the
+            // invitations it holds for the members v2 includes.
+            give(&device, &f.history, 1);
+            let mut genesis_only = History::genesis(&f.a);
+            genesis_only.links.clear();
+            let first = device
+                .import_refresh_records_at(CIRCLE, &paired_records(&genesis_only), &genesis_only.links, members, true, None, &[], NOW)
+                .unwrap();
+            assert_eq!(state_of_version(&first, 1).0, Accepted);
+            give(&device, &f.history, 2);
+            let report = device
+                .import_refresh_records_at(CIRCLE, &paired_records(&f.history), &f.history.links, members, true, None, &[], NOW)
+                .unwrap();
+            state_of_version(&report, 2)
+        };
+        let baseline = judged(false, &invitations(None));
+        assert_eq!(baseline.0, Accepted, "nothing kept: the owner's invitations count with one half");
+        assert_eq!(judged(true, &invitations(Some(a_root))), baseline, "kept: as pairs they count");
+        // With one half they are no evidence: the record is judged as with no invitations held.
+        let none_held: Vec<RecordMember> = members_of(&f).into_iter().map(|m| with(m, |m| m.statements.clear())).collect();
+        let without = judged(true, &none_held);
+        assert_ne!(without.0, Accepted);
+        assert_eq!(judged(false, &none_held), without);
+        assert_eq!(judged(true, &invitations(None)), without, "kept: one half");
+        assert_eq!(judged(true, &invitations(Some([0x99; 32]))), without, "kept: another key's half");
+
+        // Their head: a pair under the kept key, or no head at all.
+        let device = f.b.device();
+        keep_pq_only(&device, CIRCLE, &f.a, a_root);
+        let a_signing = hex::encode(f.a.signing_pk());
+        let verifies = |head: &MemberHead| {
+            device
+                .verify_circle_head(head.head.head_hex.clone(), head.head.signature_hex.clone(), a_signing.clone(), head.head.signature_mldsa_hex.clone())
+                .unwrap()
+                .is_some()
+        };
+        assert!(verifies(&head_at(&f.a, &f.history, 2, Some(a_root), None)));
+        assert!(!verifies(&head_at(&f.a, &f.history, 2, None, None)), "one half");
+        assert!(!verifies(&head_at(&f.a, &f.history, 2, Some([0x99; 32]), None)), "another key's half");
+        // A member with nothing kept: the Ed25519 half decides, as before.
+        let plain = f.b.device();
+        pin_mldsa(&plain, CIRCLE, &f.a, a_root);
+        let verifies_plain = |head: &MemberHead| {
+            plain
+                .verify_circle_head(head.head.head_hex.clone(), head.head.signature_hex.clone(), a_signing.clone(), head.head.signature_mldsa_hex.clone())
+                .unwrap()
+                .is_some()
+        };
+        assert!(verifies_plain(&head_at(&f.a, &f.history, 2, None, None)));
+        assert!(verifies_plain(&head_at(&f.a, &f.history, 2, Some(a_root), None)));
+        assert!(!verifies_plain(&head_at(&f.a, &f.history, 2, Some([0x99; 32]), None)));
+    }
+
+    /// The apps' own statement check (`verify_membership_statement`): from a signer held to pairs
+    /// only a pair verifies, under the key kept with their statement; and this account's own
+    /// statements once its own statement is kept.
+    #[test]
+    fn the_apps_statement_check_takes_only_a_pair_from_a_signer_held_to_pairs() {
+        use base64::Engine as _;
+        let f = fixture();
+        let a_root = [0x55u8; 32];
+        let invitation = f.a.invite(&f.b, 1);
+        let digest = statement_digest(&hex::decode(&invitation.statement_hex).unwrap());
+        let a_signing = hex::encode(f.a.signing_pk());
+        let check = |device: &CryptoManager, half: Option<String>| {
+            device.verify_membership_statement(invitation.statement_hex.clone(), invitation.signature_hex.clone(), a_signing.clone(), half).unwrap()
+        };
+        // B's device with the owner's ML-DSA key pinned and nothing kept: as before.
+        let plain = f.b.device();
+        pin_mldsa(&plain, CIRCLE, &f.a, a_root);
+        assert!(check(&plain, None));
+        assert!(check(&plain, Some(half_by(a_root, &digest))));
+        assert!(!check(&plain, Some(half_by([0x99; 32], &digest))));
+        // The owner's statement kept: only the pair.
+        let kept = f.b.device();
+        keep_pq_only(&kept, CIRCLE, &f.a, a_root);
+        assert!(!check(&kept, None), "one half");
+        assert!(!check(&kept, Some(String::new())), "an empty half");
+        assert!(check(&kept, Some(half_by(a_root, &digest))));
+        assert!(!check(&kept, Some(half_by([0x99; 32], &digest))));
+
+        // A circle the owner is not pinned in yet: their invitation into it is checked under the
+        // key this device has trusted for them anywhere, and the statement is kept for that
+        // identity, so there too only the pair verifies.
+        let elsewhere = "c2c2c2c2-2222-4333-8444-666666666666";
+        let into = f.a.statement_in(elsewhere, MembershipStatementKind::InvitationToAccount, &f.b, 1, NOW - 3600);
+        let into_digest = statement_digest(&hex::decode(&into.statement_hex).unwrap());
+        let check_into = |device: &CryptoManager, half: Option<String>| {
+            device.verify_membership_statement(into.statement_hex.clone(), into.signature_hex.clone(), a_signing.clone(), half).unwrap()
+        };
+        assert_eq!(kept.pinned_signing_key(elsewhere.into(), f.a.uid.clone()), Some(a_signing.clone()), "known by the identity pin");
+        assert!(kept.pinned_mldsa_key(elsewhere.into(), f.a.uid.clone()).is_none(), "and not pinned in that circle");
+        assert!(!check_into(&kept, None), "a new circle: one half");
+        assert!(check_into(&kept, Some(half_by(a_root, &into_digest))), "a new circle: the pair, under the kept key");
+        assert!(!check_into(&kept, Some(half_by([0x99; 32], &into_digest))));
+        assert!(check_into(&plain, None), "nothing kept: as before");
+
+        // The owner's own device: its statements verify with one half until its own statement is
+        // kept there, and only as pairs from then on.
+        let own = f.a.device();
+        own.import_pq_root(base64::engine::general_purpose::STANDARD.encode(a_root)).unwrap();
+        assert!(check(&own, None));
+        {
+            use pingolin_crypto::pq_sig::{account_pq_only_statement, derive_account_mldsa_secret, hybrid_sign, PqOnlyProduct};
+            let kem = pingolin_crypto::pq::derive_account_xwing_secret(&a_root).public_key();
+            let mldsa = derive_account_mldsa_secret(&a_root);
+            let statement =
+                account_pq_only_statement(PqOnlyProduct::Track, &f.a.uid16(), &f.a.sharing_pk(), &kem, &mldsa.public_key().unwrap());
+            let signing = pingolin_crypto::keys::Ed25519SecretKey::from_bytes(f.a.signing.to_bytes());
+            let pair = hybrid_sign(&signing, &mldsa, &statement).unwrap();
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let kept = own.keep_own_pq_only(f.a.uid.clone(), b64.encode(pair.ed25519), b64.encode(&pair.mldsa)).unwrap();
+            assert_eq!(kept, crate::types::PqOnlyKeep::Kept);
+        }
+        assert!(!check(&own, None), "its own, with one half");
+        assert!(check(&own, Some(half_by(a_root, &digest))));
+
+        // And its own records: a new device of the account takes the chain its account signed
+        // before the statement only under the account's own paired head.
+        let fresh = || {
+            let device = f.a.device();
+            device.import_pq_root(base64::engine::general_purpose::STANDARD.encode(a_root)).unwrap();
+            {
+                use pingolin_crypto::pq_sig::{account_pq_only_statement, derive_account_mldsa_secret, hybrid_sign, PqOnlyProduct};
+                let kem = pingolin_crypto::pq::derive_account_xwing_secret(&a_root).public_key();
+                let mldsa = derive_account_mldsa_secret(&a_root);
+                let statement =
+                    account_pq_only_statement(PqOnlyProduct::Track, &f.a.uid16(), &f.a.sharing_pk(), &kem, &mldsa.public_key().unwrap());
+                let signing = pingolin_crypto::keys::Ed25519SecretKey::from_bytes(f.a.signing.to_bytes());
+                let pair = hybrid_sign(&signing, &mldsa, &statement).unwrap();
+                let b64 = base64::engine::general_purpose::STANDARD;
+                device.keep_own_pq_only(f.a.uid.clone(), b64.encode(pair.ed25519), b64.encode(&pair.mldsa)).unwrap();
+            }
+            give(&device, &f.history, 2);
+            device
+        };
+        let members = members_of(&f);
+        let import = |device: &CryptoManager, own_head: Option<&SignedCircleHead>| {
+            let report =
+                device.import_refresh_records_at(CIRCLE, &f.history.signed(), &f.history.links, &members, true, own_head, &[], NOW).unwrap();
+            report.versions.iter().map(|row| (row.version, row.state)).collect::<Vec<_>>()
+        };
+        let waits = import(&fresh(), None);
+        assert!(waits.iter().any(|(_, state)| *state == RecordVersionState::Waiting), "its own records with one half, no head: {waits:?}");
+        assert!(!waits.iter().any(|(_, state)| *state == RecordVersionState::Accepted), "{waits:?}");
+        let one_half = head_at(&f.a, &f.history, 2, None, None).head;
+        assert_eq!(import(&fresh(), Some(&one_half)), waits, "its own head with one half is no head");
+        let paired = head_at(&f.a, &f.history, 2, Some(a_root), None).head;
+        let taken = import(&fresh(), Some(&paired));
+        assert!(taken.iter().any(|(version, state)| *version == 2 && *state != RecordVersionState::Waiting), "under its own paired head: {taken:?}");
+        assert!(!taken.iter().any(|(_, state)| *state == RecordVersionState::Waiting), "{taken:?}");
     }
 
     /// P, the lowest accepted version whose record's half verified here under its signer's

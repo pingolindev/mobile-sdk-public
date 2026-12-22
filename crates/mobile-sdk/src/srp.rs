@@ -84,10 +84,10 @@ pub struct SrpLoginProof {
     /// and optionally usable for post-auth channel binding. Callers that
     /// don't need it can ignore this field.
     pub session_key: String,
-    /// Post-quantum D2 (docs security/post-quantum.md, 7d): the login key, from the same
-    /// bcrypt output as `x` (`login_key_from_bcrypt`), sent in step 2 as `login_key` beside
-    /// `client_proof`. A step 2 answer without `server_proof` means the server took this key
-    /// and ran no SRP; it stands only when this key was sent.
+    /// The login key, from the same bcrypt output as `x` (`login_key_from_bcrypt`),
+    /// sent in step 2 as `login_key` beside `client_proof`. A step 2 answer without
+    /// `server_proof` means the server took this key and ran no SRP; it stands only
+    /// when this key was sent.
     #[uniffi(default = None)]
     pub login_key: Option<String>,
 }
@@ -214,10 +214,10 @@ fn login_key_of(bcrypt_output: &str) -> String {
     encoded
 }
 
-/// Post-quantum D2 (docs security/post-quantum.md, 7d): the login key, standard base64 of
-/// BLAKE3 derive_key("pingolin.login_key.v1", the bcrypt output as UTF-8), for a client that
-/// runs bcrypt itself (both Android apps). The same bcrypt output its SRP `x` starts from;
-/// the account site derives the same (auth account/src/lib/srp.ts loginKeyFromBcrypt).
+/// The login key, standard base64 of BLAKE3 derive_key("pingolin.login_key.v1", the bcrypt
+/// output as UTF-8), for a client that runs bcrypt itself (both Android apps). The same bcrypt
+/// output its SRP `x` starts from; the account site derives the same
+/// (auth account/src/lib/srp.ts loginKeyFromBcrypt).
 #[uniffi::export]
 pub fn login_key_from_bcrypt(bcrypt_output: String) -> String {
     let bcrypt_output = Zeroizing::new(bcrypt_output);

@@ -259,7 +259,7 @@ impl InactivityMonitor {
     /// for them.
     ///
     /// `timestamp` is Unix ms and is stored verbatim, then compared against the
-    /// local clock — a skewed or already-stale timestamp ages the user by that
+    /// local clock: a skewed or already-stale timestamp ages the user by that
     /// much. A user who isn't being monitored is silently ignored.
     pub async fn record_activity(&self, user_id: &str, timestamp: i64) {
         let mut users = self.monitored_users.write().await;

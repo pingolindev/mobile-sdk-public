@@ -622,7 +622,7 @@ pub fn seal_backup_file(
 
 /// Whether a file picked by the user is a sealed container.
 ///
-/// Branch on this rather than on the filename — a sealed backup comes from the
+/// Branch on this rather than on the filename: a sealed backup comes from the
 /// same picker as a plain one.
 #[uniffi::export]
 pub fn is_sealed_backup_file(text: String) -> bool {

@@ -81,15 +81,22 @@ tokio = { version = "1.43", features = ["sync", "macros", "rt-multi-thread", "ti
 # Android targets breaks the cross-compile.
 #
 # gRPC client (with TLS for HTTPS endpoints)
-# tonic 0.14 has no "tls" feature: select a crypto backend. tls-ring
-# (ring-backed rustls) is used because it cross-compiles cleanly to the
-# Android targets without the NDK toolchain that tls-aws-lc (aws-lc-rs)
-# needs. Keep both tls-webpki-roots (Mozilla CA bundle; required on Android
+# tonic 0.14 has no "tls" feature: select a crypto backend. tls-aws-lc, the
+# provider whose key exchange has the post-quantum hybrid group
+# X25519MLKEM768; the `prefer-post-quantum` feature on the rustls line below
+# puts it first, as for the downloads (src/tls.rs). tonic builds its own TLS
+# config and takes a provider by feature: with tls-ring, which has only
+# classical groups, every location upload would run on X25519. tls-ring must not
+# be turned on anywhere in this build (track-proto's tonic included): with both
+# features on, tonic takes ring. location.rs has the test that reads the
+# upload channel's ClientHello. aws-lc-rs is in the library already, for
+# src/tls.rs and for pingolin-crypto's ML-DSA.
+# Keep both tls-webpki-roots (Mozilla CA bundle; required on Android
 # where system CAs aren't reachable) and tls-native-roots (system CAs) for
 # maximum cross-platform compatibility.
 # tonic-prost provides the runtime ProstCodec that track-proto's generated
 # client (LocationIngestClient, used in location.rs) references.
-tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots", "tls-native-roots"] }
+tonic = { version = "0.14", features = ["tls-aws-lc", "tls-webpki-roots", "tls-native-roots"] }
 tonic-prost = "0.14"
 prost = "0.14"
 futures = "0.3"

@@ -60,7 +60,7 @@ pub trait SecureStorageCallback: Send + Sync {
 
 /// Secure storage manager that delegates to platform-specific implementations.
 ///
-/// SECURITY: No fallback storage is provided — every operation fails with
+/// SECURITY: No fallback storage is provided: every operation fails with
 /// `StorageError` until platform code registers a `SecureStorageCallback`. That
 /// is deliberate: credentials only ever live in the platform's protected store
 /// (Android KeyStore-backed storage, iOS Keychain), never in an in-memory or
@@ -148,18 +148,18 @@ impl SecureStorage {
     }
 
     /// Whether a JWT is present in secure storage. It is NOT parsed or checked
-    /// for expiry, and a storage error reads as "not authenticated" — treat this
+    /// for expiry, and a storage error reads as "not authenticated"; treat this
     /// as a UI hint, never as an authorization decision.
     pub fn is_authenticated(&self) -> bool {
         self.get_token().ok().flatten().is_some()
     }
 
     /// Logout: deletes the JWT and refresh token only. The user ID, device ID
-    /// and stored private key survive — use `clear_all_data` for a full wipe.
+    /// and stored private key survive; use `clear_all_data` for a full wipe.
     ///
     /// Both deletes are ALWAYS attempted, and the first error is reported only
     /// after that. Short-circuiting on the JWT delete would leave the refresh
-    /// token on the device after a "successful-looking" logout — a live
+    /// token on the device after a "successful-looking" logout: a live
     /// credential that still mints new access tokens.
     pub fn logout(&self) -> Result<(), MobileError> {
         let jwt_result = self.delete(keys::JWT_TOKEN.to_string());
@@ -170,7 +170,7 @@ impl SecureStorage {
     }
 
     /// Full wipe of the SDK's data in the platform store, including the stored
-    /// private key — a much stronger reset than `logout`.
+    /// private key, a much stronger reset than `logout`.
     pub fn clear_all_data(&self) -> Result<(), MobileError> {
         let callback = self.callback.read().unwrap_or_else(|e| e.into_inner());
         let callback = callback.as_ref().ok_or_else(|| {

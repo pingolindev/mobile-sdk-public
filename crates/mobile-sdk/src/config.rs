@@ -57,7 +57,7 @@ pub enum Environment {
 pub struct SdkConfig {
     /// Authentication service endpoint.
     pub auth_endpoint: String,
-    /// Location ingest endpoint. gRPC, not REST — see `LocationManager`.
+    /// Location ingest endpoint. gRPC, not REST; see `LocationManager`.
     pub ingest_endpoint: String,
     /// REST endpoint for everything that is not location ingest.
     pub api_endpoint: String,

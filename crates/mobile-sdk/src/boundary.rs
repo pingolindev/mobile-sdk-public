@@ -125,7 +125,7 @@ impl BoundaryChecker {
     ///
     /// `accuracy_meters` is the fix's reported horizontal accuracy. It is
     /// OPTIONAL and defaults to `None`, which means "unknown" and treats the fix
-    /// as usable — so a caller that does not pass it gets ungated evaluation.
+    /// as usable, so a caller that does not pass it gets ungated evaluation.
     ///
     /// Why it exists: a fix rougher than a boundary's own radius decides
     /// nothing about it, and the crossing this function reports is broadcast to
@@ -138,7 +138,7 @@ impl BoundaryChecker {
     /// user, and how coarse that gets depends on the location provider:
     ///
     ///   Play services  `FusedLocationProvider` -> `PRIORITY_BALANCED_POWER_ACCURACY`,
-    ///                  documented as roughly 100 m — and place-alert rings START at
+    ///                  documented as roughly 100 m, and place-alert rings START at
     ///                  100 m, so the nominal figure sits exactly on the smallest
     ///                  ring. Nominal is a target, not a bound.
     ///   no Play        `NETWORK_PROVIDER` FIRST, then GPS. Wifi/cell positioning,
@@ -149,7 +149,7 @@ impl BoundaryChecker {
     /// gate is a DEFENCE against what the platform may return, not a harvest of
     /// fixes we asked to be rough.
     ///
-    /// A boundary the fix cannot resolve is skipped ENTIRELY — no crossing, and
+    /// A boundary the fix cannot resolve is skipped ENTIRELY: no crossing, and
     /// its remembered state is left untouched. Advancing state from a fix we
     /// declined to trust is the trap: a suppressed ENTER would leave the checker
     /// believing the device is inside, and the next genuine EXIT would announce
@@ -263,7 +263,7 @@ impl BoundaryChecker {
     }
 
     /// Last known inside/outside state, or `None` if no fix has been checked
-    /// against this boundary yet — an unprimed boundary is not "outside".
+    /// against this boundary yet: an unprimed boundary is not "outside".
     pub async fn is_inside_boundary(&self, boundary_id: String) -> Option<bool> {
         self.states.read().await.get(&boundary_id).copied()
     }

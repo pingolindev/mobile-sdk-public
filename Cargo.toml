@@ -37,7 +37,12 @@ authors = ["Pingolin Team"]
 # targets (aarch64/armv7/x86_64-linux-android) without the NDK toolchain
 # that aws-lc-rs requires.
 [workspace.dependencies]
-tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots"] }
+# No TLS feature here: track-proto only needs tonic's generated client and
+# server types, and each consumer picks its own TLS (crates/mobile-sdk:
+# tls-aws-lc; the track services: their own workspace). A tls-ring here would
+# reach the mobile SDK through track-proto, and tonic takes ring whenever that
+# feature is on, which has no post-quantum key exchange.
+tonic = "0.14"
 tonic-prost = "0.14"
 tonic-build = "0.14"
 tonic-prost-build = "0.14"

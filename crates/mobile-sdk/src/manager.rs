@@ -53,7 +53,7 @@ impl CircleManager {
             .remove(&circle_id);
     }
 
-    /// Unordered — `HashMap` iteration order, not insertion order.
+    /// Unordered: `HashMap` iteration order, not insertion order.
     pub fn get_all_circles(&self) -> Vec<Circle> {
         self.circles
             .read()
@@ -83,7 +83,7 @@ impl Default for CircleManager {
 
 /// Holds the JWT and user id in memory for the life of the process. Callers
 /// are responsible for persisting the token themselves (platform secure
-/// storage) — nothing here survives a restart.
+/// storage); nothing here survives a restart.
 #[derive(uniffi::Object)]
 pub struct SessionManager {
     token: Arc<RwLock<Option<String>>>,
@@ -109,7 +109,7 @@ impl SessionManager {
         self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Logout. Leaves `user_id` in place — clear it separately if needed.
+    /// Logout. Leaves `user_id` in place; clear it separately if needed.
     pub fn clear_token(&self) {
         tracing::info!("Clearing JWT token (logout)");
         *self.token.write().unwrap_or_else(|e| e.into_inner()) = None;

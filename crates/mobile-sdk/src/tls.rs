@@ -17,17 +17,21 @@
 
 //! TLS for the SDK's own downloads (geocoding files).
 //!
+//! The location upload channel is tonic's, which builds its own TLS config:
+//! it takes the same provider through the `tls-aws-lc` feature (Cargo.toml),
+//! and location.rs tests what its ClientHello offers.
+//!
 //! rustls on aws-lc-rs, the provider whose key exchange includes the
 //! post-quantum hybrid group X25519MLKEM768; the `prefer-post-quantum`
-//! feature puts it first, so every ClientHello carries its key share. `ring`,
-//! which reqwest picked before, has only classical groups, so a recording of
+//! feature puts it first, so every ClientHello carries its key share. With a
+//! provider that has only classical groups, such as `ring`, a recording of
 //! these connections (which areas a user downloads) could be decrypted once
 //! X25519 falls. A server without the hybrid answers the X25519 share.
 //!
 //! The config is handed to reqwest instead of installed as the process
 //! default: an app embeds the SDK, and a library should not change TLS for
-//! everything else in the process. Trust is the same as before: the
-//! webpki-roots store reqwest used.
+//! everything else in the process. The trusted roots are those of the
+//! webpki-roots store.
 
 use std::sync::Arc;
 

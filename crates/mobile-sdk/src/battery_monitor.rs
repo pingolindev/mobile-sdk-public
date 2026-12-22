@@ -193,7 +193,7 @@ impl BatteryMonitor {
     }
 
     /// Replace the whole notify set. With no circles set, alerts are computed
-    /// and then dropped — see `check_and_trigger_alert`.
+    /// and then dropped; see `check_and_trigger_alert`.
     pub async fn set_circles(&self, circle_ids: Vec<String>) {
         let mut circles = self.circle_ids.write().await;
         circles.clear();

@@ -84,6 +84,15 @@ fn encode_geohash(lat: f64, lng: f64, precision: usize) -> String {
 }
 
 /// A geocoding result from a local query
+/// What `TileGeocoder::ensure_place_tiles_loaded_within` loaded: the ids whose
+/// places are loaded, in the order given, and the bytes it downloaded for them,
+/// so that a caller can give the next ring what is left of one total.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PlaceFilesLoaded {
+    pub ids: Vec<String>,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct GeocodingResult {
     /// Single-line display text: address rows hold the street line ("900 East
@@ -115,8 +124,8 @@ pub struct GeocodingResult {
     ///
     /// Preferred source is the POI's OWN housenumber/street, which newer tile
     /// generations carry on the `pois` table for Overture-sourced rows.
-    /// Anything without one — OSM-sourced rows, and every row from an older
-    /// tile — falls back to the nearest address in the same cell, which is an
+    /// Anything without one (OSM-sourced rows, and every row from an older
+    /// tile) falls back to the nearest address in the same cell, which is an
     /// approximation: the venue's real house number may differ.
     ///
     /// None on address rows (their `text` already is the street) and when
@@ -2157,6 +2166,90 @@ impl TileGeocoder {
         loaded.into_inner()
     }
 
+    /// Load the place files of `ids` in their order, [`Self::LOAD_WORKERS`] at a
+    /// time (four when only `total` limits them), no part over `part_cap` and no
+    /// more than `total` downloaded in all. Each load reserves what it may
+    /// download before it starts and gives back what it did not use, so the
+    /// loads in flight never add up past `total`; a part too large for its share
+    /// is tried again at the end, alone, with what is left (not with `part_cap`,
+    /// which a part never passes). The bytes downloaded.
+    fn load_places_within(&self, ids: &[String], part_cap: Option<u64>, total: Option<u64>, rt: &tokio::runtime::Runtime) -> u64 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if ids.is_empty() {
+            return 0;
+        }
+        // A share: the part cap, else a quarter of the total, so that four loads run at once.
+        let share = match (part_cap, total) {
+            (Some(p), Some(t)) => p.min(t),
+            (Some(p), None) => p,
+            (None, Some(t)) => (t / 4).max(1),
+            (None, None) => u64::MAX,
+        };
+        let workers = match (part_cap, total) {
+            (None, Some(_)) => 4,
+            _ => Self::LOAD_WORKERS,
+        }
+        .min(ids.len());
+        // What the loads done have downloaded plus what the loads in flight may.
+        let committed = Mutex::new(0u64);
+        let spent = Mutex::new(0u64);
+        let left_over: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        let next = AtomicUsize::new(0);
+        let run = |i: usize| {
+            let allow = {
+                let mut c = committed.lock().unwrap_or_else(|e| e.into_inner());
+                let a = total.map_or(share, |t| share.min(t.saturating_sub(*c)));
+                *c += if total.is_some() { a } else { 0 };
+                a
+            };
+            if allow == 0 {
+                left_over.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+                return;
+            }
+            let cap = (allow != u64::MAX).then_some(allow);
+            let got = self.ensure_pois_tile_within(&ids[i], rt, cap);
+            if total.is_some() {
+                let used = *got.as_ref().unwrap_or(&0);
+                *committed.lock().unwrap_or_else(|e| e.into_inner()) -= allow - used.min(allow);
+            }
+            match got {
+                Ok(used) => *spent.lock().unwrap_or_else(|e| e.into_inner()) += used,
+                Err(e) if is_over_cap(&e) => {
+                    tracing::info!("place file {} left for now: {}", ids[i], e);
+                    left_over.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+                }
+                Err(e) => tracing::warn!("place file {} not loaded: {}", ids[i], e),
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= ids.len() {
+                        break;
+                    }
+                    run(i);
+                });
+            }
+        });
+        let mut spent = spent.into_inner().unwrap_or_else(|e| e.into_inner());
+        // Only a total leaves anything worth trying again: a part over `part_cap` stays over it.
+        let (Some(t), None) = (total, part_cap) else { return spent };
+        let mut again = left_over.into_inner().unwrap_or_else(|e| e.into_inner());
+        again.sort_unstable();
+        for i in again {
+            let left = t.saturating_sub(spent);
+            if left == 0 {
+                break;
+            }
+            match self.ensure_pois_tile_within(&ids[i], rt, Some(left)) {
+                Ok(used) => spent += used,
+                Err(e) => tracing::info!("place file {} left: {}", ids[i], e),
+            }
+        }
+        spent
+    }
+
     /// Soft cap on tile DB handles kept in memory. Each ~3 MB
     /// decompressed; a long cross-city session can otherwise grow
     /// unbounded. 30 covers ~90 MB worst case which both phones and
@@ -2231,7 +2324,7 @@ impl TileGeocoder {
         label: &str,
         rt: &tokio::runtime::Runtime,
         cap: Option<u64>,
-    ) -> Result<(), MobileError> {
+    ) -> Result<u64, MobileError> {
         let storage_dir = Path::new(&self.storage_path);
         if !storage_dir.exists() {
             std::fs::create_dir_all(storage_dir)
@@ -2266,26 +2359,27 @@ impl TileGeocoder {
             "Downloaded {} ({} bytes compressed, {} bytes decompressed)",
             label, bytes.len(), decompressed
         );
-        Ok(())
+        Ok(bytes.len() as u64)
     }
 
     /// Ensure the enriched POI tile (`pois/<id>`) is loaded, downloading if the
     /// on-disk copy is missing or stale vs the manifest's `pois_version`, no more
     /// than `cap` bytes. Parallel to `ensure_tile_loaded` but keyed off the pois
     /// family, so a POI refresh never invalidates cached address tiles.
-    fn ensure_pois_tile_within(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<(), MobileError> {
+    fn ensure_pois_tile_within(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<u64, MobileError> {
         if self.touch_pois(tile_id) {
-            return Ok(());
+            return Ok(0);
         }
         self.with_gate(&format!("poi:{tile_id}"), || self.load_pois_tile(tile_id, rt, cap))
     }
 
-    /// The POI tile `tile_id`, loaded, downloading no more than `cap` bytes.
-    /// Under the tile's gate (ensure_pois_tile_within).
-    fn load_pois_tile(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<(), MobileError> {
+    /// The POI tile `tile_id`, loaded, downloading no more than `cap` bytes; how
+    /// many it downloaded (0 from the phone). Under the tile's gate
+    /// (ensure_pois_tile_within).
+    fn load_pois_tile(&self, tile_id: &str, rt: &tokio::runtime::Runtime, cap: Option<u64>) -> Result<u64, MobileError> {
         // Loaded while this caller waited for the gate.
         if self.touch_pois(tile_id) {
-            return Ok(());
+            return Ok(0);
         }
         let storage_dir = Path::new(&self.storage_path);
         let tile_path = storage_dir.join(format!("poi_{}.sqlite", tile_id));
@@ -2296,7 +2390,7 @@ impl TileGeocoder {
             let cached = std::fs::read_to_string(&meta_path).ok().map(|s| s.trim().to_string());
             match (&expected, &cached) {
                 (Some(exp), Some(c)) if !exp.is_empty() && exp == c => {
-                    return self.load_pois_from_disk(tile_id, tile_path.to_str().unwrap_or_default());
+                    return self.load_pois_from_disk(tile_id, tile_path.to_str().unwrap_or_default()).map(|()| 0);
                 }
                 _ => {
                     let _ = std::fs::remove_file(&tile_path);
@@ -2330,13 +2424,13 @@ impl TileGeocoder {
                     let _ = std::fs::write(&meta_path, &version);
                     tracing::info!("POI tile {} from its compact cell: {} bytes fetched, {} places written in {} ms",
                         tile_id, fetched, places, started.elapsed().as_millis());
-                    return self.load_pois_from_disk(tile_id, tile_path.to_str().unwrap_or_default());
+                    return self.load_pois_from_disk(tile_id, tile_path.to_str().unwrap_or_default()).map(|()| u64::from(fetched));
                 }
                 Err(e) => tracing::warn!("POI tile {} not written from its compact cell: {}", tile_id, e),
             }
         }
-        self.fetch_decompress_to(&url, &tile_path, &meta_path, &version, &format!("poi tile {}", tile_id), rt, cap)?;
-        self.load_pois_from_disk(tile_id, tile_path.to_str().unwrap_or_default())
+        let fetched = self.fetch_decompress_to(&url, &tile_path, &meta_path, &version, &format!("poi tile {}", tile_id), rt, cap)?;
+        self.load_pois_from_disk(tile_id, tile_path.to_str().unwrap_or_default()).map(|()| fetched)
     }
 
     /// Load a POI tile from disk into the `loaded_pois` map (LRU-capped).
@@ -2371,7 +2465,7 @@ impl TileGeocoder {
             match self.ensure_pois_tile_within(tile_id, rt, cap) {
                 Err(e) if is_over_cap(&e) => tracing::info!("POI tile left: {}", e),
                 Err(e) => tracing::warn!("POI tile load failed: {}", e),
-                Ok(()) => {}
+                Ok(_) => {}
             }
         }
     }
@@ -2726,6 +2820,18 @@ impl TileGeocoder {
                 if already_loaded_pois.contains(tile_id) {
                     continue;
                 }
+                // The address tiles' stop, for the place files: past the cap each
+                // load would close the oldest, and the place files a caller loaded
+                // for this very search (a ring of the farther-away step, the area's)
+                // are the oldest by then.
+                if self
+                    .loaded_pois
+                    .lock()
+                    .map(|t| t.len() >= Self::MAX_LOADED_TILES)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 if let Some(ref expected) = pois_version {
                     let meta_path = path.with_file_name(format!("poi_{}.meta", tile_id));
                     let cached = std::fs::read_to_string(&meta_path).ok().map(|s| s.trim().to_string());
@@ -2790,8 +2896,8 @@ impl TileGeocoder {
         self.compact.lock().unwrap_or_else(|e| e.into_inner()).enabled = enabled;
     }
 
-    /// Ask the worldwide name index (docs geocoding/name-index.py) for a search that names no
-    /// town and finds nothing on the map, or not. Off by default.
+    /// Ask the worldwide name index for a search that names no town and finds nothing on the
+    /// map, or not. Off by default.
     pub fn set_name_index(&self, enabled: bool) {
         self.names.lock().unwrap_or_else(|e| e.into_inner()).enabled = enabled;
     }
@@ -3200,7 +3306,7 @@ impl TileGeocoder {
     ///
     /// Searches every tile cached on disk. Auto-loads any disk-cached tiles
     /// not yet in memory before searching, so forward results cover
-    /// everywhere the user has ever reverse-geocoded — not just tiles
+    /// everywhere the user has ever reverse-geocoded, not just tiles
     /// touched in the current app session.
     pub fn forward(&self, query: &str, limit: u32) -> Vec<GeocodingResult> {
         self.forward_near(query, limit, None, None)
@@ -3264,7 +3370,7 @@ impl TileGeocoder {
         Ok(self.load_tiles(&tile_ids, crate::location::get_shared_runtime(), None))
     }
 
-    /// Download + load ONLY the single tile containing `(lat, lng)` — no
+    /// Download + load ONLY the single tile containing `(lat, lng)`, no
     /// neighbor fan-out. Surgical primitive for the "default the search scope
     /// to the current city/viewport" path: one precision-4 tile (~760 km²)
     /// covers the user's whole city, so this makes cross-town addresses in
@@ -3360,6 +3466,38 @@ impl TileGeocoder {
         self.tiles_by_ids(tile_ids, Some(u64::from(max_bytes)))
     }
 
+    /// The tiles a place search reads when it found nothing near the map (docs
+    /// geocoding/farther.py): those of rings 2 and 3 around (`lat`, `lng`) that
+    /// have a place file, each ring nearest first. Two empty rings while no
+    /// manifest is loaded, or where no tile is under the point.
+    pub fn farther_rings(&self, lat: f64, lng: f64) -> Vec<Vec<String>> {
+        let manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = manifest.as_ref() else {
+            return vec![Vec::new(); crate::farther::RINGS.len()];
+        };
+        crate::farther::rings((lat, lng), &|t| m.tiles.contains(t), &|t| m.pois.contains(t))
+    }
+
+    /// The place files of `tile_ids` (never their area files), loaded in the
+    /// order given, several at a time: the farther-away step of a place search
+    /// (docs geocoding/farther.py, rule 6). No part over `part_cap` bytes when
+    /// given (a metered network, once the person asked), and no more than
+    /// `total` bytes downloaded in all when given (8 MB by itself on an
+    /// unmetered one). A place file already loaded costs nothing. The ids whose
+    /// places are loaded after the call, in the order given, and the bytes
+    /// downloaded: the next ring is given what is left of the total.
+    pub fn ensure_place_tiles_loaded_within(&self, tile_ids: Vec<String>, part_cap: Option<u32>, total: Option<u32>) -> PlaceFilesLoaded {
+        let ids: Vec<String> = {
+            let manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = manifest.as_ref() else { return PlaceFilesLoaded { ids: Vec::new(), bytes: 0 } };
+            let mut seen = std::collections::HashSet::new();
+            tile_ids.into_iter().filter(|id| m.pois.contains(id) && seen.insert(id.clone())).collect()
+        };
+        let bytes = self.load_places_within(&ids, part_cap.map(u64::from), total.map(u64::from), crate::location::get_shared_runtime());
+        let open = self.loaded_pois.lock().unwrap_or_else(|e| e.into_inner());
+        PlaceFilesLoaded { ids: ids.into_iter().filter(|id| open.contains_key(id)).collect(), bytes }
+    }
+
     /// Per-city addr+POI shard lookup, the same shape the web client uses:
     /// fetches the shard (`<base_url>/addr/<geoname_id>.sqlite.zst`) on first
     /// use, disk-caches it, then asks it for the words
@@ -3367,7 +3505,7 @@ impl TileGeocoder {
     /// `poi_index(poi_norm, tile_id)`). Returns the deduplicated tile IDs that contain the
     /// term, or empty vec on:
     ///   - empty term
-    ///   - shard missing on CDN (404 — small cities w/o OA coverage)
+    ///   - shard missing on CDN (404: small cities w/o OA coverage)
     ///   - shard query returned no rows
     ///   - any I/O failure (logged, not raised)
     /// Caller treats all four cases identically and falls back to the
@@ -4014,7 +4152,7 @@ mod tests {
 /// Result row for a city/town lookup.
 ///
 /// `tile_id` is the geohash of the city's centroid as known to the matching
-/// `TileGeocoder` manifest — callers pass it back into the tile geocoder
+/// `TileGeocoder` manifest; callers pass it back into the tile geocoder
 /// (which auto-downloads the tile) to refine the search to street level.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct CityResult {
@@ -4068,7 +4206,7 @@ pub struct CityResult {
     pub standing: f64,
     /// The name of the region `admin1` stands for: "England" for ENG, "Leinster"
     /// for L, "Bavaria" for 02. From the list's `regions` table; empty where the
-    /// list has none (lists made before 2026-11-26) or the region has no name.
+    /// list has none (lists made before the table existed) or the region has no name.
     /// Set by `CityIndex::search` and `CityIndex::search_ranked`.
     #[uniffi(default = "")]
     pub admin1_name: String,
@@ -4869,14 +5007,14 @@ impl CityIndex {
     }
 
     /// Ensure tier 2 is on disk and loaded. Call this only after tier 1
-    /// has returned no matches for a non-empty query — paying for tier 2
+    /// has returned no matches for a non-empty query: paying for tier 2
     /// when most users will never need it would waste bandwidth.
     pub fn ensure_tier2(&self, url: String) -> Result<(), MobileError> {
         self.ensure_tier(2, &url)
     }
 
     /// Ensure tier 3 is on disk and loaded. Call this only after tier 2
-    /// has returned no matches for a non-empty query — small-community
+    /// has returned no matches for a non-empty query: small-community
     /// data is the rarest miss path, so the bandwidth cost should land
     /// on the few users who actually type one in.
     pub fn ensure_tier3(&self, url: String) -> Result<(), MobileError> {
@@ -4890,7 +5028,7 @@ impl CityIndex {
 
     /// Ensure the per-country fast-path file is on disk and loaded.
     /// `url` is `<base>/cities/by-country/<cc>.sqlite.zst`. Returns
-    /// `Ok(false)` on a soft miss (404 — country has no file) so the
+    /// `Ok(false)` on a soft miss (404: country has no file) so the
     /// caller can fall through to the global tier cascade. Idempotent.
     pub fn ensure_country_tier(&self, url: String) -> Result<bool, MobileError> {
         if self.is_country_tier_loaded() {
@@ -4948,14 +5086,14 @@ impl CityIndex {
     /// time, but the country tier's rows overlap with the globals).
     ///
     /// Every loaded tier is queried in full and the union is ranked. The
-    /// obvious cheaper shape — fill from the country tier, then top up
-    /// from tier 1 only if slots remain — is what makes `"delhi"` from a
+    /// obvious cheaper shape (fill from the country tier, then top up
+    /// from tier 1 only if slots remain) is what makes `"delhi"` from a
     /// US device return Delhi, CA and never Delhi, IN: the locale tier
     /// fills every slot, so the population ordering `search_tier`
     /// carefully applies cannot see across tiers to overrule it.
     ///
     /// The sort is stable, so cities with equal population keep tier
-    /// order — the locale's own file still wins a genuine tie.
+    /// order; the locale's own file still wins a genuine tie.
     pub fn search(&self, query: String, limit: u32) -> Vec<CityResult> {
         let mut combined = Vec::new();
         // Which tiers are actually open. A city hint that resolves nowhere looks
@@ -5051,9 +5189,9 @@ impl CityIndex {
     /// The town lists the manifest names (`TileGeocoder::cities_version`). When
     /// it is not the version the lists here were last checked under, each one
     /// is asked about again at its next search instead of up to a week later
-    /// (`CITY_LIST_RECHECK_MS`). On 2026-11-29 a test phone still searched with
-    /// lists from before the 11-27 publish (no region names), and took "roma"
-    /// for Roma, TX, which the lists of 11-27 put after Rome. The web fetches
+    /// (`CITY_LIST_RECHECK_MS`). A test phone once kept searching with
+    /// lists from before a publish (no region names), and took "roma"
+    /// for Roma, TX, which the new lists put after Rome. The web fetches
     /// its lists again on the same field. The lists of well-known places are
     /// not in it.
     pub fn follow_lists_version(&self, version: String) {
@@ -5200,7 +5338,7 @@ impl CityIndex {
         towns
     }
 
-    /// Drop every tier file from disk and from memory — the three global tiers
+    /// Drop every tier file from disk and from memory: the three global tiers
     /// AND the per-country fast-path file. Useful for "Clear cache" in
     /// Settings → Storage.
     pub fn clear_cache(&self) -> Result<(), MobileError> {
@@ -6218,6 +6356,42 @@ mod tile_residency_tests {
     /// "Couldn't find that address in Oakdale, CA" for an address that is sitting
     /// on disk, in a tile the engine matches correctly the moment it is actually
     /// resident.
+    /// The same for place files: more cached on disk than the cap, and the
+    /// search that follows a load of place files alone (the farther-away step)
+    /// still reads every one it was handed.
+    #[test]
+    fn deliberately_loaded_place_files_survive_the_search_that_follows() {
+        let dir = std::env::temp_dir().join(format!("pgn_resident_pois_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempGuard(dir);
+        let write_places = |id: &str, name: &str| {
+            let conn = Connection::open(dir.path().join(format!("poi_{id}.sqlite"))).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pois (id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT, city TEXT, state TEXT,
+                     country TEXT, lat REAL NOT NULL, lng REAL NOT NULL, source TEXT, housenumber TEXT, street TEXT, postcode TEXT);
+                 CREATE VIRTUAL TABLE pois_fts USING fts5(name, category, city, content='pois', content_rowid='id');",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO pois (name, lat, lng) VALUES (?1, 37.7, -120.8)", rusqlite::params![name]).unwrap();
+            conn.execute_batch("INSERT INTO pois_fts(pois_fts) VALUES('rebuild');").unwrap();
+        };
+        let ring: Vec<String> = (0..16).map(|i| format!("9qd{}", ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'b', 'c', 'd', 'e', 'f', 'g'][i])).collect();
+        for id in &ring {
+            write_places(id, &format!("Ring Store {id}"));
+        }
+        for i in 0..(TileGeocoder::MAX_LOADED_TILES + 10) {
+            write_places(&format!("zz{:03}", i), "Elsewhere Store");
+        }
+        let g = TileGeocoder::new(dir.path().to_string_lossy().to_string());
+        for id in &ring {
+            g.load_pois_from_disk(id, dir.path().join(format!("poi_{id}.sqlite")).to_str().unwrap()).unwrap();
+        }
+        let rows = g.forward_near_in("ring store".to_string(), 50, None, None, ring.clone());
+        assert_eq!(rows.len(), ring.len(), "the scan closed place files handed to the search: {rows:?}");
+        assert!(ring.iter().all(|id| g.loaded_pois.lock().unwrap().contains_key(id)));
+    }
+
     #[test]
     fn a_deliberately_loaded_tile_survives_the_search_that_follows() {
         let dir = std::env::temp_dir().join(format!("pgn_resident_{}", std::process::id()));
@@ -7960,6 +8134,120 @@ mod parallel_load_tests {
         assert_eq!(rows.first().map(|r| r.text.clone()), Some("1 Alder Road".to_string()), "{rows:?}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// A place file as the CDN has it, zstd'd: the one place `name`, and `pad`
+    /// bytes of other names so that files can differ in size.
+    fn place_file(name: &str, pad: usize) -> Vec<u8> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("pgn_par_place_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pois (id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT, city TEXT, state TEXT,
+                 country TEXT, lat REAL NOT NULL, lng REAL NOT NULL, source TEXT, housenumber TEXT, street TEXT, postcode TEXT);
+             CREATE VIRTUAL TABLE pois_fts USING fts5(name, category, city, content='pois', content_rowid='id');",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO pois (name, city, state, country, lat, lng) VALUES (?1, 'Modesto', 'CA', 'US', 37.64, -121.0)",
+            rusqlite::params![name]).unwrap();
+        // Text that zstd cannot shrink much: a different number in each name.
+        let mut seed = 12345u64;
+        let mut filler = String::new();
+        while filler.len() < pad {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            filler.push_str(&format!("{:x} ", seed));
+        }
+        if pad > 0 {
+            conn.execute("INSERT INTO pois (name, lat, lng) VALUES (?1, 0, 0)", rusqlite::params![filler]).unwrap();
+        }
+        conn.execute_batch("INSERT INTO pois_fts(pois_fts) VALUES('rebuild');").unwrap();
+        drop(conn);
+        let raw = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        zstd::encode_all(raw.as_slice(), 3).unwrap()
+    }
+
+    /// The farther-away step reads place files only, nearest first as given,
+    /// and stays within its total: here each file is larger than a quarter of
+    /// it, so none fits a share, and the ones that fit what is left load one
+    /// after the other, in order, until the next would pass the total.
+    #[test]
+    fn place_files_alone_load_within_the_total() {
+        let ids = ["9q9y", "9q9v", "9q9z", "9q9w", "9q9x"];
+        let files: HashMap<String, Vec<u8>> =
+            ids.iter().enumerate().map(|(i, id)| (format!("/pois/{id}.sqlite.zst"), place_file(&format!("Store {i}"), 20_000))).collect();
+        let size = files.values().map(|f| f.len() as u64).max().unwrap();
+        let smallest = files.values().map(|f| f.len() as u64).min().unwrap();
+        assert!(size - smallest < smallest / 10, "files of about one size: {smallest} to {size}");
+        let served = serve(files, std::time::Duration::from_millis(20));
+        let (g, dir) = geocoder("places_total", &served.base, &ids, &ids);
+        let total = (size * 3 + size / 2) as u32;
+        let loaded = g.ensure_place_tiles_loaded_within(ids.iter().map(|s| s.to_string()).collect(), None, Some(total));
+        assert_eq!(loaded.ids, ["9q9y", "9q9v", "9q9z"]);
+        assert!(loaded.bytes >= smallest * 3 && loaded.bytes <= u64::from(total), "{} bytes of {total}", loaded.bytes);
+        let asked = served.asked.lock().unwrap().clone();
+        assert!(asked.iter().all(|a| a.starts_with("/pois/")), "no area file: {asked:?}");
+        assert!(!dir.join("tile_9q9y.sqlite").exists());
+        // What is loaded is searched, place files and all, in the cells asked.
+        let rows = g.forward_near_in("store 1".to_string(), 5, None, None, vec!["9q9v".to_string()]);
+        assert_eq!(rows.first().map(|r| r.name.clone().unwrap_or_default()), Some("Store 1".to_string()), "{rows:?}");
+        // Loaded already: nothing downloaded again, and it counts as loaded whatever the total.
+        let before = served.asked.lock().unwrap().len();
+        let again = g.ensure_place_tiles_loaded_within(vec!["9q9v".to_string()], None, Some(1));
+        assert_eq!((again.ids, again.bytes), (vec!["9q9v".to_string()], 0));
+        assert_eq!(served.asked.lock().unwrap().len(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a metered network, once asked: no part over the cap, side by side, the
+    /// rest loaded; ids without a place file, or not in the manifest, cost nothing.
+    #[test]
+    fn a_part_over_the_metered_cap_is_left() {
+        let small = place_file("Small Store", 0);
+        let big = place_file("Big Store", 60_000);
+        let cap = small.len() as u32 + 1_000;
+        assert!(big.len() as u32 > cap);
+        let files = HashMap::from([
+            ("/pois/9q9y.sqlite.zst".to_string(), small.clone()),
+            ("/pois/9q9v.sqlite.zst".to_string(), big),
+            ("/pois/9q9z.sqlite.zst".to_string(), small),
+        ]);
+        let served = serve(files, std::time::Duration::from_millis(100));
+        let (g, dir) = geocoder("places_cap", &served.base, &["9q9y", "9q9v", "9q9z", "9q9w"], &["9q9y", "9q9v", "9q9z"]);
+        let wanted = ["9q9y", "9q9v", "9q9z", "9q9w", "zzzz"].iter().map(|s| s.to_string()).collect();
+        let loaded = g.ensure_place_tiles_loaded_within(wanted, Some(cap), None);
+        assert_eq!(loaded.ids, ["9q9y", "9q9z"]);
+        assert!(loaded.bytes > 0 && loaded.bytes <= 2 * u64::from(cap), "{}", loaded.bytes);
+        let asked = served.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        assert!(served.most_at_once.load(Ordering::SeqCst) >= 2, "one at a time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rings come from the manifest in use: none before one is loaded, and
+    /// the rule's (farther.rs) once it is.
+    #[test]
+    fn the_farther_rings_follow_the_manifest() {
+        let served = serve(HashMap::new(), std::time::Duration::ZERO);
+        let none = TileGeocoder::with_base_url(std::env::temp_dir().to_string_lossy().to_string(), served.base.clone());
+        assert_eq!(none.farther_rings(37.64, -121.0), vec![Vec::<String>::new(), Vec::new()]);
+        let at = (37.6391, -120.9969);
+        let mut cells = Vec::new();
+        for i in -4..=4 {
+            for j in -4..=4 {
+                cells.push(crate::geocoding::encode_geohash(at.0 + f64::from(i) * 0.17, at.1 + f64::from(j) * 0.35, 4));
+            }
+        }
+        let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
+        let (g, dir) = geocoder("rings", &served.base, &refs, &refs[..40]);
+        let rings = g.farther_rings(at.0, at.1);
+        assert_eq!(rings.len(), 2);
+        assert!(rings.iter().flatten().all(|t| refs[..40].contains(&t.as_str())), "only tiles with places: {rings:?}");
+        assert!(!rings[0].is_empty() && !rings[1].is_empty(), "{rings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
