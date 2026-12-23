@@ -17,17 +17,17 @@
 
 //! Background Monitoring Service
 //!
-//! This module provides the infrastructure for monitoring circle members' locations
-//! in the background, even when the app is not in the foreground.
+//! This module provides the infrastructure for monitoring circle members'
+//! locations in the background, even when the app is not in the foreground.
 //!
-//! ## Platform Integration
+//! The background execution itself is platform-specific, and the platform's own
+//! code starts it. What this module has for it:
 //!
-//! The actual background execution is platform-specific. This module provides:
 //! 1. A queue for processing location updates
 //! 2. Persistence for monitoring state across app restarts
 //! 3. Callbacks for platform code to implement push notifications
 //!
-//! ### iOS Implementation Guide
+//! On iOS:
 //!
 //! ```swift
 //! // 1. Enable Background Modes in Xcode:
@@ -41,7 +41,7 @@
 //! func application(_ application: UIApplication,
 //!                  performFetchWithCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
 //!     // Fetch latest locations from server
-//!     // Pass to BackgroundMonitorService.processQueuedLocations()
+//!     // Pass to BackgroundMonitorService.processQueue()
 //!     // Show local notification if crossing detected
 //!     completionHandler(.newData)
 //! }
@@ -56,7 +56,7 @@
 //! }
 //! ```
 //!
-//! ### Android Implementation Guide
+//! On Android:
 //!
 //! ```kotlin
 //! // 1. Add foreground service permission:
@@ -285,7 +285,7 @@ impl BackgroundMonitorService {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to process location for {}: {:?}", loc.user_id, e);
+                    tracing::warn!("Failed to process a queued location: {:?}", e);
                 }
             }
 
@@ -350,7 +350,7 @@ impl BackgroundMonitorService {
         };
 
         let state: PersistedState = serde_json::from_str(&json)
-            .map_err(|e| MobileError::InvalidInput(format!("Invalid persisted state: {}", e)))?;
+            .map_err(|e| MobileError::InvalidInput(format!("Invalid persisted state: {}", crate::error_text::json(&e))))?;
 
         for (user_id, circle_ids) in state.monitored_users {
             for circle_id in circle_ids {

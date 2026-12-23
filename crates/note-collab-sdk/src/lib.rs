@@ -964,7 +964,7 @@ pub struct NoteShareWrapParams {
 fn uuid_to_16_bytes(s: &str) -> Result<[u8; 16], CollabError> {
     uuid::Uuid::parse_str(s)
         .map(|u| *u.as_bytes())
-        .map_err(|e| CollabError::Aead(format!("invalid UUID {}: {}", s, e)))
+        .map_err(|_| CollabError::Aead("an id is not a UUID".into()))
 }
 
 fn note_share_sig_input(params: &NoteShareWrapParams) -> Result<blake3::Hash, CollabError> {
@@ -978,7 +978,7 @@ fn note_share_sig_input(params: &NoteShareWrapParams) -> Result<blake3::Hash, Co
     let item = uuid_to_16_bytes(&params.item_id)?;
     let wrapped = base64::engine::general_purpose::STANDARD
         .decode(params.wrapped_key_b64.as_bytes())
-        .map_err(|e| CollabError::Aead(format!("wrapped_key not base64: {}", e)))?;
+        .map_err(|_| CollabError::Aead("wrapped_key is not base64".into()))?;
     if wrapped.len() > u8::MAX as usize {
         return Err(CollabError::Aead(
             "wrapped_key exceeds u8 length prefix".into(),
@@ -1204,7 +1204,7 @@ pub fn verify_note_share_wrap_gen(
         effective_generation: 0,
     };
     let pk = hex::decode(&signing_pubkey_hex)
-        .map_err(|e| CollabError::Aead(format!("pubkey hex: {}", e)))?;
+        .map_err(|_| CollabError::Aead("pubkey is not hex".into()))?;
     if pk.len() != 32 {
         return Err(CollabError::Aead(format!(
             "signing pubkey must be 32 bytes (got {})",
@@ -1216,7 +1216,7 @@ pub fn verify_note_share_wrap_gen(
     let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr)
         .map_err(|e| CollabError::Aead(format!("invalid pubkey: {}", e)))?;
     let sig_bytes = hex::decode(&signature_hex)
-        .map_err(|e| CollabError::Aead(format!("signature hex: {}", e)))?;
+        .map_err(|_| CollabError::Aead("signature is not hex".into()))?;
     if sig_bytes.len() != 64 {
         return Err(CollabError::Aead(format!(
             "signature must be 64 bytes (got {})",
@@ -1297,13 +1297,13 @@ pub fn compute_note_safety_number(
     let self_uuid = uuid_to_16_bytes(&self_user_id)?;
     let peer_uuid = uuid_to_16_bytes(&peer_user_id)?;
     let self_sharing =
-        hex::decode(&self_sharing_pubkey_hex).map_err(|e| CollabError::Aead(e.to_string()))?;
+        hex::decode(&self_sharing_pubkey_hex).map_err(|_| CollabError::Aead("pubkey is not hex".into()))?;
     let self_signing =
-        hex::decode(&self_signing_pubkey_hex).map_err(|e| CollabError::Aead(e.to_string()))?;
+        hex::decode(&self_signing_pubkey_hex).map_err(|_| CollabError::Aead("pubkey is not hex".into()))?;
     let peer_sharing =
-        hex::decode(&peer_sharing_pubkey_hex).map_err(|e| CollabError::Aead(e.to_string()))?;
+        hex::decode(&peer_sharing_pubkey_hex).map_err(|_| CollabError::Aead("pubkey is not hex".into()))?;
     let peer_signing =
-        hex::decode(&peer_signing_pubkey_hex).map_err(|e| CollabError::Aead(e.to_string()))?;
+        hex::decode(&peer_signing_pubkey_hex).map_err(|_| CollabError::Aead("pubkey is not hex".into()))?;
     if [
         self_sharing.len(),
         self_signing.len(),
@@ -2134,3 +2134,31 @@ mod pq_share_seal_tests {
     }
 }
 
+
+#[cfg(test)]
+mod error_text_tests {
+    use super::*;
+
+    /// An error names the field that doesn't read, never what was in it.
+    #[test]
+    fn a_malformed_id_or_key_is_not_quoted() {
+        const ID: &str = "0c9d7a31-2f4e-4b58-8d16-7e5a9b3c2f01";
+        let key = "ab".repeat(32);
+        let number = |id: &str, sharing: &str| {
+            compute_note_safety_number(id.into(), sharing.into(), key.clone(), ID.into(), key.clone(), key.clone()).unwrap_err()
+        };
+        let params = NoteShareWrapParams {
+            sender_user_id: ID.into(),
+            recipient_user_id: ID.into(),
+            item_id: ID.into(),
+            content_key_version: 1,
+            wrapped_key_b64: "Zoë's list".into(),
+        };
+        for e in [number("Zoë's list", &key), number(ID, "Zoë's list"), sign_note_share_wrap(vec![1; 32], params).unwrap_err()] {
+            let said = format!("{e} {e:?}");
+            for quoted in ["Zoë", "'Z'", "symbol", "offset"] {
+                assert!(!said.contains(quoted), "{said}");
+            }
+        }
+    }
+}

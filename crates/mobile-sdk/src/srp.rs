@@ -216,8 +216,7 @@ fn login_key_of(bcrypt_output: &str) -> String {
 
 /// The login key, standard base64 of BLAKE3 derive_key("pingolin.login_key.v1", the bcrypt
 /// output as UTF-8), for a client that runs bcrypt itself (both Android apps). The same bcrypt
-/// output its SRP `x` starts from; the account site derives the same
-/// (auth account/src/lib/srp.ts loginKeyFromBcrypt).
+/// output its SRP `x` starts from; the account site derives the same key.
 #[uniffi::export]
 pub fn login_key_from_bcrypt(bcrypt_output: String) -> String {
     let bcrypt_output = Zeroizing::new(bcrypt_output);
@@ -639,8 +638,8 @@ mod tests {
         }
     }
 
-    /// The account site pins the same bytes (auth account/test/login-key.test.ts): two BLAKE3
-    /// implementations, one key.
+    /// The account site pins the same bytes (in its own tests): two BLAKE3 implementations,
+    /// one key.
     #[test]
     fn the_login_key_is_the_account_sites() {
         assert_eq!(LOGIN_KEY_CONTEXT, "pingolin.login_key.v1");

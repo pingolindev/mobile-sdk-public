@@ -248,10 +248,10 @@ impl GeocodingDownloader {
 /// Where the tiles, city lists and shards are published.
 const CDN_URL: &str = "https://geocoding.pingolin.com";
 
-/// A file's URL for one build of its family. A rebuild overwrites the files
-/// under the names they had, so without the version a cache on the way can
-/// answer with an earlier build's copy, which would then be kept here as the
-/// new one.
+// A file's URL names one build of its family (`versioned`): a rebuild overwrites the
+// files under the names they had, so without the version a cache on the way can answer
+// with an earlier build's copy, which would then be kept here as the new one.
+
 /// What a download larger than its caller allows fails with
 /// (`TileGeocoder::ensure_tile_for_coords_loaded_within`), read by `is_over_cap`.
 const OVER_CAP: &str = "larger than the download allowed";
@@ -278,7 +278,7 @@ async fn body_within(mut resp: reqwest::Response, cap: Option<u64>) -> Body {
     let Some(cap) = cap else {
         return match resp.bytes().await {
             Ok(b) => Body::Read(b.to_vec()),
-            Err(e) => Body::Failed(format!("{e:?}")),
+            Err(e) => Body::Failed(crate::error_text::net(e)),
         };
     };
     if let Some(n) = resp.content_length().filter(|&n| n > cap) {
@@ -294,7 +294,7 @@ async fn body_within(mut resp: reqwest::Response, cap: Option<u64>) -> Body {
                 }
             }
             Ok(None) => return Body::Read(out),
-            Err(e) => return Body::Failed(format!("{e:?}")),
+            Err(e) => return Body::Failed(crate::error_text::net(e)),
         }
     }
 }
@@ -315,10 +315,10 @@ enum CompactCell {
 /// lookup reads yet. Its journal is kept in memory, so none is left on disk to
 /// be applied to another file.
 fn fold_shard_file(file: &Path) -> Result<(), String> {
-    let conn = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string())?;
+    let conn = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| crate::error_text::sql(&e))?;
     let mode: String = conn
         .query_row("PRAGMA journal_mode = MEMORY", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::error_text::sql(&e))?;
     if !mode.eq_ignore_ascii_case("memory") {
         return Err(format!("journal mode {mode}"));
     }
@@ -493,7 +493,7 @@ fn store_cached_manifest(
         write_atomically(&dir.join(MANIFEST_CACHE_BODY), body)?;
     }
     let meta_bytes = serde_json::to_vec(meta)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, crate::error_text::json(&e)))?;
     write_atomically(&dir.join(MANIFEST_CACHE_META), &meta_bytes)
 }
 
@@ -533,7 +533,7 @@ async fn fetch_if_changed(
     let resp = request
         .send()
         .await
-        .map_err(|e| MobileError::NetworkError(format!("{:?}", e)))?;
+        .map_err(|e| MobileError::NetworkError(crate::error_text::net(e)))?;
 
     let header = |name: reqwest::header::HeaderName| {
         resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
@@ -559,7 +559,7 @@ async fn fetch_if_changed(
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| MobileError::NetworkError(e.to_string()))?
+        .map_err(|e| MobileError::NetworkError(crate::error_text::net(e)))?
         .to_vec();
     Ok(Fetched::Body { bytes, etag, last_modified, fresh_for_secs })
 }
@@ -847,7 +847,7 @@ fn query_pois_table(
 /// one written without it gets it first, once (`compact::ensure_full_text`). If
 /// that fails it is searched without, with like.
 fn open_indexed(path: &str, fts: &str) -> Result<Connection, MobileError> {
-    let open = || Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| MobileError::StorageError(e.to_string()));
+    let open = || Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| MobileError::StorageError(crate::error_text::sql(&e)));
     let conn = open()?;
     if crate::tile_search::has_table(&conn, fts) {
         return Ok(conn);
@@ -1773,9 +1773,9 @@ impl TileGeocoder {
             }
             let url = format!("{}/{}", self.base_url, COMPACT_MANIFEST);
             let fetched = rt.block_on(async {
-                let resp = self.client.get(&url).send().await.map_err(|e| e.to_string())?;
-                let resp = resp.error_for_status().map_err(|e| e.to_string())?;
-                resp.json::<crate::compact::Manifest>().await.map_err(|e| e.to_string())
+                let resp = self.client.get(&url).send().await.map_err(crate::error_text::net)?;
+                let resp = resp.error_for_status().map_err(crate::error_text::net)?;
+                resp.json::<crate::compact::Manifest>().await.map_err(crate::error_text::net)
             });
             let mut st = self.compact.lock().unwrap_or_else(|e| e.into_inner());
             st.checked = Some(std::time::Instant::now());
@@ -1845,9 +1845,9 @@ impl TileGeocoder {
             }
             let url = format!("{}/{}", self.base_url, crate::name_index::MANIFEST);
             let fetched = rt.block_on(async {
-                let resp = self.client.get(&url).send().await.map_err(|e| e.to_string())?;
-                let resp = resp.error_for_status().map_err(|e| e.to_string())?;
-                resp.json::<NamesManifest>().await.map_err(|e| e.to_string())
+                let resp = self.client.get(&url).send().await.map_err(crate::error_text::net)?;
+                let resp = resp.error_for_status().map_err(crate::error_text::net)?;
+                resp.json::<NamesManifest>().await.map_err(crate::error_text::net)
             });
             let mut st = self.names.lock().unwrap_or_else(|e| e.into_inner());
             st.checked = Some(std::time::Instant::now());
@@ -1953,7 +1953,7 @@ impl TileGeocoder {
                         Some(e)
                     }
                     Err(e) => {
-                        tracing::warn!("Compact {} region {} not read: {}", family, region_id, e);
+                        tracing::warn!("A region's compact {} not read: {}", family, e);
                         None
                     }
                 },
@@ -1968,11 +1968,11 @@ impl TileGeocoder {
         match rt.block_on(crate::compact::fetch_cell(&self.client, &url, entry)) {
             Ok(payload) if payload.get(5) == Some(&kind) => CompactCell::Fetched(payload, entry.length),
             Ok(payload) => {
-                tracing::warn!("Compact {} cell {} is of kind {:?}", family, cell_id, payload.get(5));
+                tracing::warn!("A compact cell of the {} is of kind {:?}", family, payload.get(5));
                 CompactCell::Missing
             }
             Err(e) => {
-                tracing::warn!("Compact {} cell {} not read: {}", family, cell_id, e);
+                tracing::warn!("A compact cell of the {} not read: {}", family, e);
                 CompactCell::Missing
             }
         }
@@ -1995,7 +1995,7 @@ impl TileGeocoder {
             })?;
 
             if !manifest.tiles.contains(tile_id) {
-                return Err(MobileError::StorageError(format!("Unknown tile: {}", tile_id)));
+                return Err(MobileError::StorageError("a tile the manifest does not hold".to_string()));
             }
 
             // Tile URL is always `<base>/tiles/<tile_id>.sqlite.zst`;
@@ -2023,7 +2023,7 @@ impl TileGeocoder {
         // The same file built from its compact cell: an eighth of the bytes.
         let compact = self.compact_cell("areas", crate::compact::KIND_AREA, tile_id, &tiles_version, rt, cap);
         if let CompactCell::TooLarge(n) = compact {
-            return Err(over_cap(&format!("tile {tile_id}'s compact cell"), n.into(), cap));
+            return Err(over_cap("an address tile's compact cell", n.into(), cap));
         }
         if let CompactCell::Fetched(cell, fetched) = compact {
             let tile_path = storage_dir.join(format!("tile_{}.sqlite", tile_id));
@@ -2035,11 +2035,11 @@ impl TileGeocoder {
                         tracing::debug!("Failed to write meta sidecar for tile {}: {}", tile_id, e);
                     }
                     // While the compact files are being tried: what a cell costs here.
-                    tracing::info!("Tile {} from its compact cell: {} bytes fetched, {} addresses and {} places written in {} ms",
+                    tracing::debug!("Tile {} from its compact cell: {} bytes fetched, {} addresses and {} places written in {} ms",
                         tile_id, fetched, addresses, places, started.elapsed().as_millis());
                     return Ok(());
                 }
-                Err(e) => tracing::warn!("Tile {} not written from its compact cell: {}", tile_id, e),
+                Err(e) => tracing::warn!("An address tile not written from its compact cell: {}", e),
             }
         }
 
@@ -2051,7 +2051,7 @@ impl TileGeocoder {
                     Ok(resp) if resp.status().is_success() => {
                         match body_within(resp, cap).await {
                             Body::Read(b) => return Ok(b),
-                            Body::TooLarge(n) => return Err(over_cap(&format!("tile {tile_id}"), n, cap)),
+                            Body::TooLarge(n) => return Err(over_cap("an address tile", n, cap)),
                             Body::Failed(e) => {
                                 tracing::debug!(
                                     "Tile {} attempt {}/3: body read failed: {}",
@@ -2070,11 +2070,12 @@ impl TileGeocoder {
                         last_err = Some(format!("HTTP {}", status));
                     }
                     Err(e) => {
+                        let e = crate::error_text::net(e);
                         tracing::debug!(
-                            "Tile {} attempt {}/3: request failed: {:?}",
+                            "Tile {} attempt {}/3: request failed: {}",
                             tile_id, attempt, e
                         );
-                        last_err = Some(format!("{:?}", e));
+                        last_err = Some(e);
                     }
                 }
                 if attempt < 3 {
@@ -2137,11 +2138,11 @@ impl TileGeocoder {
             match self.ensure_address_tile_loaded(tile_id, rt, cap) {
                 Ok(()) => true,
                 Err(e) if is_over_cap(&e) => {
-                    tracing::info!("Tile {} left: {}", tile_id, e);
+                    tracing::debug!("Tile {} left: {}", tile_id, e);
                     false
                 }
                 Err(e) => {
-                    tracing::warn!("Skipping tile {}: {}", tile_id, e);
+                    tracing::warn!("Skipping an address tile: {}", e);
                     false
                 }
             }
@@ -2215,10 +2216,10 @@ impl TileGeocoder {
             match got {
                 Ok(used) => *spent.lock().unwrap_or_else(|e| e.into_inner()) += used,
                 Err(e) if is_over_cap(&e) => {
-                    tracing::info!("place file {} left for now: {}", ids[i], e);
+                    tracing::debug!("place file {} left for now: {}", ids[i], e);
                     left_over.lock().unwrap_or_else(|e| e.into_inner()).push(i);
                 }
-                Err(e) => tracing::warn!("place file {} not loaded: {}", ids[i], e),
+                Err(e) => tracing::warn!("a place file not loaded: {}", e),
             }
         };
         std::thread::scope(|scope| {
@@ -2244,7 +2245,7 @@ impl TileGeocoder {
             }
             match self.ensure_pois_tile_within(&ids[i], rt, Some(left)) {
                 Ok(used) => spent += used,
-                Err(e) => tracing::info!("place file {} left: {}", ids[i], e),
+                Err(e) => tracing::debug!("place file {} left: {}", ids[i], e),
             }
         }
         spent
@@ -2337,11 +2338,11 @@ impl TileGeocoder {
                 match client.get(url).send().await {
                     Ok(resp) if resp.status().is_success() => match body_within(resp, cap).await {
                         Body::Read(b) => return Ok(b),
-                        Body::TooLarge(n) => return Err(over_cap(label, n, cap)),
+                        Body::TooLarge(n) => return Err(over_cap("a place file", n, cap)),
                         Body::Failed(e) => last_err = Some(e),
                     },
                     Ok(resp) => last_err = Some(format!("HTTP {}", resp.status())),
-                    Err(e) => last_err = Some(format!("{:?}", e)),
+                    Err(e) => last_err = Some(crate::error_text::net(e)),
                 }
                 if attempt < 3 {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
@@ -2406,7 +2407,7 @@ impl TileGeocoder {
                 MobileError::StorageError("Tile manifest not loaded".to_string())
             })?;
             if !m.pois.contains(tile_id) {
-                return Err(MobileError::StorageError(format!("No POI tile: {}", tile_id)));
+                return Err(MobileError::StorageError("no place file for this tile".to_string()));
             }
             (
                 versioned(format!("{}/pois/{}.sqlite.zst", self.base_url, tile_id), &m.pois_version),
@@ -2415,18 +2416,18 @@ impl TileGeocoder {
         };
         let compact = self.compact_cell("places", crate::compact::KIND_PLACES, tile_id, &version, rt, cap);
         if let CompactCell::TooLarge(n) = compact {
-            return Err(over_cap(&format!("POI tile {tile_id}'s compact cell"), n.into(), cap));
+            return Err(over_cap("a place file's compact cell", n.into(), cap));
         }
         if let CompactCell::Fetched(cell, fetched) = compact {
             let started = std::time::Instant::now();
             match crate::compact::write_db(&tile_path, &cell) {
                 Ok((_, places)) => {
                     let _ = std::fs::write(&meta_path, &version);
-                    tracing::info!("POI tile {} from its compact cell: {} bytes fetched, {} places written in {} ms",
+                    tracing::debug!("POI tile {} from its compact cell: {} bytes fetched, {} places written in {} ms",
                         tile_id, fetched, places, started.elapsed().as_millis());
                     return self.load_pois_from_disk(tile_id, tile_path.to_str().unwrap_or_default()).map(|()| u64::from(fetched));
                 }
-                Err(e) => tracing::warn!("POI tile {} not written from its compact cell: {}", tile_id, e),
+                Err(e) => tracing::warn!("A place file not written from its compact cell: {}", e),
             }
         }
         let fetched = self.fetch_decompress_to(&url, &tile_path, &meta_path, &version, &format!("poi tile {}", tile_id), rt, cap)?;
@@ -2607,7 +2608,7 @@ impl TileGeocoder {
                 .and_then(|_| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
             if let Err(e) = done {
                 let _ = std::fs::remove_file(&tmp);
-                tracing::warn!("city shard {} not folded: {}", geoname_id, e);
+                tracing::warn!("a town's shard not folded: {}", e);
                 self.shard_fold_failed
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2649,14 +2650,15 @@ impl TileGeocoder {
                     Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                         Ok(b) => return Ok(Some(b.to_vec())),
                         Err(e) => {
+                            let e = crate::error_text::net(e);
                             tracing::debug!(
-                                "city shard {} attempt {}/{}: body read failed: {:?}",
+                                "city shard {} attempt {}/{}: body read failed: {}",
                                 geoname_id,
                                 attempt,
                                 attempts,
                                 e
                             );
-                            last_err = Some(format!("{:?}", e));
+                            last_err = Some(e);
                         }
                     },
                     Ok(resp) => {
@@ -2671,14 +2673,15 @@ impl TileGeocoder {
                         last_err = Some(format!("HTTP {}", status));
                     }
                     Err(e) => {
+                        let e = crate::error_text::net(e);
                         tracing::debug!(
-                            "city shard {} attempt {}/{}: request failed: {:?}",
+                            "city shard {} attempt {}/{}: request failed: {}",
                             geoname_id,
                             attempt,
                             attempts,
                             e
                         );
-                        last_err = Some(format!("{:?}", e));
+                        last_err = Some(e);
                     }
                 }
                 if attempt < attempts {
@@ -3049,7 +3052,7 @@ impl TileGeocoder {
                             parsed = Some(manifest);
                             break;
                         }
-                        Err(e) => tracing::warn!("{} did not parse: {}", fname, e),
+                        Err(e) => tracing::warn!("{} did not parse: {}", fname, crate::error_text::json(&e)),
                     }
                 }
                 Err(e) => tracing::warn!("{} unavailable: {}", fname, e),
@@ -3409,7 +3412,7 @@ impl TileGeocoder {
         match self.ensure_tile_within(&tile_id, rt, Some(u64::from(max_bytes))) {
             Ok(()) => Ok(true),
             Err(e) if is_over_cap(&e) => {
-                tracing::info!("Tile {} left: {}", tile_id, e);
+                tracing::debug!("Tile {} left: {}", tile_id, e);
                 Ok(false)
             }
             Err(e) => Err(e),
@@ -3450,7 +3453,7 @@ impl TileGeocoder {
     }
 
     /// Download and load several tiles by manifest id, each with its POI tile, up
-    /// to four at a time: what a town's search needs at once (its index tiles, a
+    /// to six at a time: what a town's search needs at once (its index tiles, a
     /// shard's tiles). Ids the manifest doesn't hold are soft misses, as in
     /// `ensure_tile_loaded_by_id`, and an id given twice is loaded once. How many
     /// are loaded after the call.
@@ -3466,10 +3469,10 @@ impl TileGeocoder {
         self.tiles_by_ids(tile_ids, Some(u64::from(max_bytes)))
     }
 
-    /// The tiles a place search reads when it found nothing near the map (docs
-    /// geocoding/farther.py): those of rings 2 and 3 around (`lat`, `lng`) that
-    /// have a place file, each ring nearest first. Two empty rings while no
-    /// manifest is loaded, or where no tile is under the point.
+    /// The tiles a place search reads when it found nothing near the map: those
+    /// of rings 2 and 3 around (`lat`, `lng`) that have a place file, each ring
+    /// nearest first. Two empty rings while no manifest is loaded, or where no
+    /// tile is under the point.
     pub fn farther_rings(&self, lat: f64, lng: f64) -> Vec<Vec<String>> {
         let manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = manifest.as_ref() else {
@@ -3479,13 +3482,12 @@ impl TileGeocoder {
     }
 
     /// The place files of `tile_ids` (never their area files), loaded in the
-    /// order given, several at a time: the farther-away step of a place search
-    /// (docs geocoding/farther.py, rule 6). No part over `part_cap` bytes when
-    /// given (a metered network, once the person asked), and no more than
-    /// `total` bytes downloaded in all when given (8 MB by itself on an
-    /// unmetered one). A place file already loaded costs nothing. The ids whose
-    /// places are loaded after the call, in the order given, and the bytes
-    /// downloaded: the next ring is given what is left of the total.
+    /// order given, several at a time: the farther-away step of a place
+    /// search. No part over `part_cap` bytes when given (a metered network, once
+    /// the person asked), and no more than `total` bytes downloaded in all when
+    /// given (8 MB by itself on an unmetered one). A place file already loaded
+    /// costs nothing. The ids whose places are loaded after the call, in the
+    /// order given, and the bytes downloaded: the next ring is given what is left of the total.
     pub fn ensure_place_tiles_loaded_within(&self, tile_ids: Vec<String>, part_cap: Option<u32>, total: Option<u32>) -> PlaceFilesLoaded {
         let ids: Vec<String> = {
             let manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
@@ -3512,8 +3514,8 @@ impl TileGeocoder {
     /// neighbors-load path.
     pub fn lookup_city_shard_tiles(&self, geoname_id: i64, term: String) -> Vec<String> {
         let term = term.trim().to_string();
-        tracing::info!(geoname_id, term_tokens = term.split_whitespace().count(),
-                       "lookup_city_shard_tiles: begin");
+        tracing::debug!(geoname_id, term_tokens = term.split_whitespace().count(),
+                        "lookup_city_shard_tiles: begin");
         if term.is_empty() {
             return Vec::new();
         }
@@ -3539,7 +3541,7 @@ impl TileGeocoder {
         let open = || match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!("city shard open failed: {}", e);
+                tracing::warn!("city shard open failed: {}", crate::error_text::sql(&e));
                 None
             }
         };
@@ -3689,6 +3691,32 @@ mod tests {
     }
 
     use super::*;
+
+    /// A tile's file name and address say where someone looked: neither the
+    /// error of a file that doesn't open nor that of a request names them.
+    #[test]
+    fn an_error_names_no_tile() {
+        let dir = std::env::temp_dir().join("pgn-no-such-folder");
+        let path = dir.join("tile_u33d.sqlite");
+        for e in [
+            open_indexed(path.to_str().unwrap(), "addresses_fts").unwrap_err(),
+            open_city_list(&path).unwrap_err(),
+        ] {
+            let said = format!("{e} {e:?}");
+            assert!(!said.contains("u33d"), "{said}");
+            assert!(said.contains("unable to open") || said.contains("Unable to open"), "{said}");
+        }
+        assert!(!fold_shard_file(&path).unwrap_err().contains("u33d"));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // Nothing listens on port 1.
+        let url = "http://127.0.0.1:1/tiles/u33d.sqlite.zst";
+        let Err(e) = rt.block_on(fetch_if_changed(&crate::tls::http_client_builder().build().unwrap(), url, None)) else {
+            panic!("answered")
+        };
+        let said = format!("{e} {e:?}");
+        assert!(!said.contains("u33d"), "{said}");
+        assert!(said.contains("Connect"), "the cause is still told: {said}");
+    }
 
     /// Builds a one-row pois table in memory, with or without the
     /// housenumber/street columns, and runs the real query path over it.
@@ -4294,9 +4322,9 @@ impl CityListMeta {
 /// Open a city list, if it is one.
 fn open_city_list(path: &Path) -> Result<Connection, MobileError> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| MobileError::StorageError(e.to_string()))?;
+        .map_err(|e| MobileError::StorageError(crate::error_text::sql(&e)))?;
     conn.prepare("SELECT geoname_id FROM cities LIMIT 1")
-        .map_err(|e| MobileError::StorageError(e.to_string()))?;
+        .map_err(|e| MobileError::StorageError(crate::error_text::sql(&e)))?;
     Ok(conn)
 }
 
@@ -4705,7 +4733,7 @@ impl CityIndex {
         let mut stmt = match conn.prepare("SELECT geoname_id, name, ascii_name FROM cities") {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("CityIndex fuzzy prepare failed: {}", e);
+                tracing::warn!("CityIndex fuzzy prepare failed: {}", crate::error_text::sql(&e));
                 return Vec::new();
             }
         };
@@ -4718,7 +4746,7 @@ impl CityIndex {
         }) {
             Ok(it) => it,
             Err(e) => {
-                tracing::warn!("CityIndex fuzzy query failed: {}", e);
+                tracing::warn!("CityIndex fuzzy query failed: {}", crate::error_text::sql(&e));
                 return Vec::new();
             }
         };
@@ -4750,7 +4778,7 @@ impl CityIndex {
         let mut stmt = match conn.prepare(&sql) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("CityIndex fuzzy fetch failed: {}", e);
+                tracing::warn!("CityIndex fuzzy fetch failed: {}", crate::error_text::sql(&e));
                 return Vec::new();
             }
         };
@@ -4812,14 +4840,14 @@ impl CityIndex {
         )) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("CityIndex ranked search prepare failed: {}", e);
+                tracing::warn!("CityIndex ranked search prepare failed: {}", crate::error_text::sql(&e));
                 return Vec::new();
             }
         };
         let mut rows = match stmt.query(rusqlite::params![match_expr]) {
             Ok(rows) => rows,
             Err(e) => {
-                tracing::warn!("CityIndex ranked search failed: {}", e);
+                tracing::warn!("CityIndex ranked search failed: {}", crate::error_text::sql(&e));
                 return Vec::new();
             }
         };
@@ -4829,7 +4857,7 @@ impl CityIndex {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
                 Err(e) => {
-                    tracing::warn!("CityIndex ranked search stopped: {}", e);
+                    tracing::warn!("CityIndex ranked search stopped: {}", crate::error_text::sql(&e));
                     break;
                 }
             };
@@ -4911,7 +4939,7 @@ impl CityIndex {
         ) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("CityIndex search prepare failed: {}", e);
+                tracing::warn!("CityIndex search prepare failed: {}", crate::error_text::sql(&e));
                 return Vec::new();
             }
         };
@@ -4947,7 +4975,7 @@ impl CityIndex {
         match rows {
             Ok(it) => it.filter_map(Result::ok).collect(),
             Err(e) => {
-                tracing::warn!("CityIndex search failed: {}", e);
+                tracing::warn!("CityIndex search failed: {}", crate::error_text::sql(&e));
                 Vec::new()
             }
         }
@@ -5189,11 +5217,9 @@ impl CityIndex {
     /// The town lists the manifest names (`TileGeocoder::cities_version`). When
     /// it is not the version the lists here were last checked under, each one
     /// is asked about again at its next search instead of up to a week later
-    /// (`CITY_LIST_RECHECK_MS`). A test phone once kept searching with
-    /// lists from before a publish (no region names), and took "roma"
-    /// for Roma, TX, which the new lists put after Rome. The web fetches
-    /// its lists again on the same field. The lists of well-known places are
-    /// not in it.
+    /// (`CITY_LIST_RECHECK_MS`): lists from before a publish can rank a name
+    /// otherwise than the new ones. The web fetches its lists again on the
+    /// same field. The lists of well-known places are not in it.
     pub fn follow_lists_version(&self, version: String) {
         if version.is_empty() {
             return;
@@ -8225,6 +8251,106 @@ mod parallel_load_tests {
         assert_eq!(asked.len(), 3, "{asked:?}");
         assert!(served.most_at_once.load(Ordering::SeqCst) >= 2, "one at a time");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Everything logged from here on at INFO and above, by every thread: tiles
+    /// load on threads of their own.
+    fn log_from_now() -> Arc<Mutex<Vec<u8>>> {
+        #[derive(Clone)]
+        struct To(Arc<Mutex<Vec<u8>>>);
+        impl Write for To {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let to = To(lines.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || to.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("the only test that logs for the whole process");
+        lines
+    }
+
+    /// What is logged while tiles and a town's shard fail to load says what failed
+    /// and why, and no id: an id says roughly where someone looked.
+    #[test]
+    fn a_failed_load_logs_no_tile_or_town() {
+        let lines = log_from_now();
+        const TOWN: i64 = 773355771;
+        let zstd = |bytes: &[u8]| zstd::encode_all(bytes, 3).unwrap();
+        let unread = zstd(&[b'x'; 4000]);
+        let large: Vec<u8> = vec![b'x'; 60_000];
+        let mut files = HashMap::from([(format!("/addr/{TOWN}.sqlite.zst"), b"no archive".to_vec())]);
+        for kind in ["tiles", "pois"] {
+            // u7za is not there, u7zb is no archive, u7zc no database, u7zd too large.
+            files.insert(format!("/{kind}/u7zb.sqlite.zst"), b"no archive".to_vec());
+            files.insert(format!("/{kind}/u7zc.sqlite.zst"), unread.clone());
+            files.insert(format!("/{kind}/u7zd.sqlite.zst"), large.clone());
+        }
+        let served = serve(files, std::time::Duration::ZERO);
+        let ids = ["u7za", "u7zb", "u7zc", "u7zd", "u7ze"];
+        let (g, dir) = geocoder("no_ids", &served.base, &ids, &ids);
+        // On the phone already, and nothing SQLite can open.
+        for file in ["tile_u7ze", "poi_u7ze"] {
+            std::fs::create_dir(dir.join(format!("{file}.sqlite"))).unwrap();
+        }
+        std::fs::write(dir.join("tile_u7ze.meta"), "u1").unwrap();
+        std::fs::write(dir.join("poi_u7ze.meta"), "p1").unwrap();
+        let _ = g.forward("station road", 5);
+        let wanted: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        g.ensure_tiles_loaded_by_ids_within(wanted.clone(), 50_000).unwrap();
+        let _ = g.ensure_place_tiles_loaded_within(wanted, Some(50_000), None);
+        assert!(g.lookup_city_shard_tiles(TOWN, "station road".into()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The compact files: a region that is no pack, and one whose cells are damaged.
+        let mut damaged = include_bytes!("../tests/data/compact-sample-areas.bin").to_vec();
+        let cells = crate::compact::directory_len(&damaged).unwrap();
+        damaged[cells..].fill(b'x');
+        let region = |bytes: &[u8], cells: usize| {
+            use sha2::Digest;
+            serde_json::json!({"bytes": bytes.len(), "sha256": hex::encode(sha2::Sha256::digest(bytes)), "cells": cells})
+        };
+        let manifest = serde_json::json!({"version": 1, "families": {"areas": {
+            "version": "a1", "path": "compact-v1/areas/", "source_version": "t1",
+            "regions": {"u7z": region(&large, 1), "9q9": region(&damaged, 3)}}}});
+        let served = serve(
+            HashMap::from([
+                ("/compact-v1/manifest-compact-v1.json".to_string(), manifest.to_string().into_bytes()),
+                ("/compact-v1/areas/u7z.bin".to_string(), large),
+                ("/compact-v1/areas/9q9.bin".to_string(), damaged),
+            ]),
+            std::time::Duration::ZERO,
+        );
+        let (g, dir) = geocoder("no_ids_compact", &served.base, &["u7zf", "9q9y"], &[]);
+        g.set_compact_files(true);
+        assert_eq!(g.ensure_tiles_loaded_by_ids(vec!["u7zf".into(), "9q9y".into()]).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let log = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        for id in ["u7z", "9q9y", &TOWN.to_string()] {
+            let named: Vec<&str> = log.lines().filter(|l| l.contains(id)).collect();
+            assert!(named.is_empty(), "{id} in the log: {named:#?}");
+        }
+        for said in [
+            "Skipping an address tile: ",
+            "POI tile load failed: ",
+            "a place file not loaded: ",
+            "Skipping unreadable tile: ",
+            "Skipping unreadable poi tile: ",
+            "city shard ensure failed: ",
+            "A region's compact areas not read: ",
+            "A compact cell of the areas not read: ",
+        ] {
+            assert!(log.contains(said), "{said:?} was not logged:\n{log}");
+        }
     }
 
     /// The rings come from the manifest in use: none before one is loaded, and

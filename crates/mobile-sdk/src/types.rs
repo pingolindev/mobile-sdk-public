@@ -412,9 +412,11 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for MobileError {
     }
 }
 
+/// The kind and the place, never serde's own words: they quote the value it met,
+/// which can be decrypted (a position sealed as JSON).
 impl From<serde_json::Error> for MobileError {
     fn from(e: serde_json::Error) -> Self {
-        MobileError::SerializationError(e.to_string())
+        MobileError::SerializationError(crate::error_text::json(&e))
     }
 }
 
@@ -648,8 +650,7 @@ pub enum MlDsaPinState {
     Changed,
 }
 
-/// What this device has kept about an identity's post-quantum-only statement (D8; docs
-/// security/post-quantum.md, section 10d).
+/// What this device has kept about an identity's post-quantum-only statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PqOnlyKept {
     /// This device verified the identity's statement and kept it.
@@ -738,6 +739,30 @@ pub enum PersonalKeyVerdict {
     TooSoon,
     /// Malformed input: bad hex or lengths, or a version outside 1..=1000000.
     Malformed,
+}
+
+/// What `keep_retired_personal_copy` did with a copy of a personal key the
+/// account has replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RetiredCopyKeep {
+    /// Its key is kept here now, to read with only: what was sealed under it
+    /// opens from now on.
+    Added,
+    /// This device holds its key already. Nothing to do.
+    AlreadyHeld,
+    /// This device can't take any copy yet, and stored nothing: the personal
+    /// key in use here isn't the recorded one in every slot that holds a key,
+    /// no signing key is loaded, or the key store can't be read. Leave the
+    /// rest of the list, and ask again later with the list and the record read
+    /// anew.
+    NotYet,
+    /// No key held here opens this copy. One made before a password reset may
+    /// open once that identity is restored here. Go on with the next copy.
+    CannotOpen,
+    /// The copy doesn't count: it is malformed, it isn't signed by this account
+    /// as it has to be, or this device already keeps as many keys as it can,
+    /// all of them replaced more recently. Go on with the next copy.
+    Refused,
 }
 
 /// What the device whose personal key IS the recorded one finds in the

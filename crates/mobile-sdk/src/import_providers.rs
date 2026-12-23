@@ -15,15 +15,15 @@
 // You should have received a copy of the GNU General Public License
 // along with Pingolin Mobile SDK. If not, see <https://www.gnu.org/licenses/>.
 
-//! Canonical list of note-import providers: the single source of truth for
-//! them. The clients can't drift on display copy, OAuth config, or
-//! instruction text because each one is generated from this list.
+//! Canonical list of note-import providers, the single source of truth for the
+//! shared ones. Their display copy, OAuth config and instruction text are written
+//! here and nowhere else in the SDK.
 //!
 //! Consumption paths:
-//! - The Note Android app and the Note web editor read a JSON file produced
+//! - The Note web editor reads a JSON file produced
 //!   by the `dump_import_providers` binary (see
 //!   `bin/dump_import_providers.rs`), which serializes [`provider_specs`]
-//!   with serde at build time.
+//!   with serde when the script below is run.
 //! - [`provider_specs`] is also exported through the generated UniFFI
 //!   bindings, for clients that want to call it natively.
 //!

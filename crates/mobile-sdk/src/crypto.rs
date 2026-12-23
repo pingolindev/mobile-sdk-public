@@ -16,7 +16,7 @@
 // along with Pingolin Mobile SDK. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::location_codec::{as_written, decode_location, encode_location};
-use crate::types::{AlertConditions, AlertEvaluationResult, AvatarKeyWrap, AvatarSealed, BoundLocation, CircleCreationData, DeletionPseudonym, EncryptedData, EnvelopeEncryptedLocation, KeyChainLinkData, KeyPair, KdfParams, KeyRotationBundle, KeyStorageCallback, KeyStoreLoad, KeyStoreStatus, KeyWrap, Location, MemberKeyBundle, OpenedLocation, OpenedText, MemberKeyRotationEntry, MobileError, PersonalKeyVerdict, PinRecord, PublishablePersonalKey, PersonalCopySealAlonePlan, PublishedCopyStatus, PinResult, PinState, PublishSessionKeyData, KemKeyPublication, MlDsaKeyPublication, MlDsaPinState, PqOnlyKeep, PqOnlyKept, PseudonymPair, SessionEncryptedData, SignWrapParams, SigningKeyPair, StoredKeyData};
+use crate::types::{AlertConditions, AlertEvaluationResult, AvatarKeyWrap, AvatarSealed, BoundLocation, CircleCreationData, DeletionPseudonym, EncryptedData, EnvelopeEncryptedLocation, KeyChainLinkData, KeyPair, KdfParams, KeyRotationBundle, KeyStorageCallback, KeyStoreLoad, KeyStoreStatus, KeyWrap, Location, MemberKeyBundle, OpenedLocation, OpenedText, MemberKeyRotationEntry, MobileError, PersonalKeyVerdict, PinRecord, PublishablePersonalKey, PersonalCopySealAlonePlan, PublishedCopyStatus, RetiredCopyKeep, PinResult, PinState, PublishSessionKeyData, KemKeyPublication, MlDsaKeyPublication, MlDsaPinState, PqOnlyKeep, PqOnlyKept, PseudonymPair, SessionEncryptedData, SignWrapParams, SigningKeyPair, StoredKeyData};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
@@ -257,20 +257,24 @@ fn personal_key_alias(circle_id: &str) -> Option<&'static str> {
 ///                       unauthenticated first contact): never signed here
 ///   `~adopted:personal` when this device last adopted the server's copy of
 ///                       the personal key (`first_pinned_at`, unix seconds)
+///   `~retired:{fingerprint}` a personal key the account has replaced, kept
+///                       from the server's list to read with; when it was
+///                       replaced is in `first_pinned_at` (unix seconds)
 ///   `~ctrust:{circle_id}:{version}` a circle key this device took on trust
 ///                       (an unauthenticated first contact): never signed here
-///   `~prev:{circle_id}:{version}` a circle key that opened ONLY with an
+///   `~prev:{circle_id}:{version}` a circle key that opened only with an
 ///                       identity from before a password reset
 ///   `~pqo:{user_id}:{signing_pubkey_hex}` an identity whose post-quantum-only
-///                       statement this device verified and kept: the record
-///                       holds the sharing, X-Wing and ML-DSA keys the statement
-///                       named, and when it was kept (`first_pinned_at`).
-///                       Add-only.
+///                       statement this device verified and kept: the record holds
+///                       the sharing, X-Wing and ML-DSA keys the statement named,
+///                       and when it was kept (`first_pinned_at`). Entries are only
+///                       added, never changed.
 const IDENTITY_PIN_PREFIX: &str = "*:";
 const PQ_ONLY_MARK_PREFIX: &str = "~pqo:";
 const UNCONFIRMED_ROTATION_PREFIX: &str = "~rot:";
 const TRUST_MARK_PREFIX: &str = "~trust:";
 const PERSONAL_ADOPTION_MARK: &str = "~adopted:personal";
+const KEPT_KEY_MARK_PREFIX: &str = "~retired:";
 const CIRCLE_TRUST_MARK_PREFIX: &str = "~ctrust:";
 const VIA_PREVIOUS_MARK_PREFIX: &str = "~prev:";
 
@@ -281,8 +285,20 @@ thread_local! {
     pub(crate) static MLDSA_HALF_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Tests only: runs once on this thread between `keep_retired_personal_copy`'s checks and its
+// write, where a call on another thread can fall.
+#[cfg(test)]
+thread_local! {
+    static BEFORE_KEEPING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// At most one adoption of the server's personal key per this many seconds.
 const PERSONAL_ADOPTION_INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+/// How many of the personal keys the account has replaced a device keeps from
+/// the server's list: as many as the server lists copies, so none it still
+/// offers is turned away for want of room.
+const MAX_KEPT_PERSONAL_KEYS: usize = 50;
 
 /// Where this device's personal keys came from.
 #[derive(Default, Clone)]
@@ -294,6 +310,31 @@ struct PersonalKeyProvenance {
     taken_on_trust: HashSet<String>,
     /// When the server's copy was last adopted (unix seconds).
     last_adoption: Option<i64>,
+    /// The personal keys kept from the server's list of replaced ones
+    /// (`keep_retired_personal_copy`): each one's fingerprint, and when the
+    /// newest copy of it was replaced (unix seconds, the server's word). A
+    /// retired key without an entry here is one this device gave up itself, or
+    /// one from before a password reset.
+    kept: HashMap<String, i64>,
+}
+
+impl PersonalKeyProvenance {
+    /// Whether the retired personal key `key` was kept from the server's list.
+    fn is_kept(&self, key: &[u8]) -> bool {
+        !self.kept.is_empty() && self.kept.contains_key(&personal_key_fingerprint(key))
+    }
+
+    /// Notes that `fingerprint`'s key has a copy replaced at `retired_at`. A
+    /// key is as recent as its newest copy. Whether that changed anything.
+    fn note_kept(&mut self, fingerprint: String, retired_at: i64) -> bool {
+        match self.kept.get(&fingerprint) {
+            Some(newest) if *newest >= retired_at => false,
+            _ => {
+                self.kept.insert(fingerprint, retired_at);
+                true
+            }
+        }
+    }
 }
 
 /// Where this device's circle keys came from, by (circle, version).
@@ -501,6 +542,58 @@ fn next_retired_version(version_map: &HashMap<i32, Zeroizing<Vec<u8>>>) -> i32 {
     version_map.keys().copied().filter(|v| *v <= 0).min().map_or(0, |lowest| lowest - 1)
 }
 
+/// The slots a personal key is held under, by their keys.
+fn personal_slots() -> [CircleKey; 2] {
+    [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT].map(CircleKey::of)
+}
+
+/// The personal slots that hold a key, if the key in use in every one of them
+/// is the account's recorded one: the one `user_id`'s pseudonym `recorded`
+/// comes from. None if another key is in use in one, or none is, or if neither
+/// slot holds a key.
+fn slots_on_the_recorded_key(
+    keys: &HashMap<CircleKey, HashMap<i32, Zeroizing<Vec<u8>>>>,
+    user_id: &str,
+    recorded: &str,
+) -> Option<Vec<CircleKey>> {
+    let mut slots = Vec::new();
+    for slot in personal_slots() {
+        let Some(versions) = keys.get(&slot).filter(|versions| !versions.is_empty()) else { continue };
+        let (_, in_use) = versions.iter().filter(|(version, _)| **version >= 1).max_by_key(|(version, _)| **version)?;
+        if user_pseudonym_for_key(in_use, user_id).as_deref() != Some(recorded) {
+            return None;
+        }
+        slots.push(slot);
+    }
+    (!slots.is_empty()).then_some(slots)
+}
+
+/// Makes room for one more key kept from the server's list, replaced at
+/// `retired_at`: when this device keeps as many as it can already, the one
+/// replaced longest ago goes, from both slots. False, and none goes, if all of
+/// them were replaced since. Only the keys in `provenance.kept` count and go:
+/// one this device gave up itself stays, however many there are.
+fn make_room_for_a_kept_key(
+    keys: &mut HashMap<CircleKey, HashMap<i32, Zeroizing<Vec<u8>>>>,
+    provenance: &mut PersonalKeyProvenance,
+    retired_at: i64,
+) -> bool {
+    if provenance.kept.len() < MAX_KEPT_PERSONAL_KEYS {
+        return true;
+    }
+    let oldest = provenance.kept.iter().min_by_key(|(fingerprint, at)| (**at, *fingerprint));
+    let Some(oldest) = oldest.filter(|(_, at)| **at < retired_at).map(|(fingerprint, _)| fingerprint.clone()) else {
+        return false;
+    };
+    provenance.kept.remove(&oldest);
+    for slot in personal_slots() {
+        if let Some(versions) = keys.get_mut(&slot) {
+            versions.retain(|version, key| *version >= 1 || personal_key_fingerprint(key) != oldest);
+        }
+    }
+    true
+}
+
 /// Format tag of `export_member_pins` blobs.
 const MEMBER_PINS_EXPORT_FORMAT: &str = "pingolin.member_pins.v1";
 
@@ -695,6 +788,8 @@ fn split_persisted_pins(
             }
         } else if key == PERSONAL_ADOPTION_MARK {
             provenance.last_adoption = Some(record.first_pinned_at);
+        } else if let Some(fingerprint) = key.strip_prefix(KEPT_KEY_MARK_PREFIX) {
+            provenance.note_kept(fingerprint.to_string(), record.first_pinned_at);
         } else if let Some(user_id) = key.strip_prefix(IDENTITY_PIN_PREFIX) {
             // Under the one spelling of the id.
             let user = canonical_id("user_id", user_id).unwrap_or_else(|_| user_id.to_ascii_lowercase());
@@ -776,6 +871,9 @@ fn join_persisted_pins(
     }
     if let Some(at) = provenance.last_adoption {
         all.insert(PERSONAL_ADOPTION_MARK.to_string(), marker(at));
+    }
+    for (fingerprint, retired_at) in &provenance.kept {
+        all.insert(format!("{}{}", KEPT_KEY_MARK_PREFIX, fingerprint), marker(*retired_at));
     }
     for (circle_id, version) in &circle_provenance.taken_on_trust {
         all.insert(format!("{}{}:{}", CIRCLE_TRUST_MARK_PREFIX, circle_id, version), marker(0));
@@ -897,6 +995,16 @@ enum StoreDecision {
     /// Keep a personal key retired (below version 1), never in use: one that
     /// came only through an identity from before a password reset.
     StoreRetired,
+}
+
+/// What a retired personal copy gave (`open_retired_copy`).
+enum RetiredCopyKey {
+    /// Signed by this account, and opened: the key in it.
+    Opened(Zeroizing<Vec<u8>>),
+    /// No key held here opens it.
+    Closed,
+    /// Not there, malformed, or not signed by this account as it has to be.
+    Refused,
 }
 
 /// Cached Argon2id-derived password key for the current app session.
@@ -1432,7 +1540,7 @@ impl CryptoManager {
         }
         versioned_map.extend(secrets);
         let circle_keys_json = serde_json::to_string(&versioned_map)
-            .map_err(|e| MobileError::StorageError(format!("Failed to serialize circle keys: {}", e)))?;
+            .map_err(|e| MobileError::StorageError(format!("Failed to serialize circle keys: {}", crate::error_text::json(&e))))?;
 
         // Always emit Some(_): an empty pin set serializes as "{}" and round-trips,
         // whereas `None` on load means "this install has never persisted pins".
@@ -1446,7 +1554,7 @@ impl CryptoManager {
             let circle_provenance = self.circle_provenance.read().unwrap_or_else(|e| e.into_inner());
             let all = join_persisted_pins(&pins, &identity, &rotations, &provenance, &circle_provenance, refresh_entries, &newest_held);
             Some(serde_json::to_string(&all).map_err(|e| {
-                MobileError::StorageError(format!("Failed to serialize pinned keys: {}", e))
+                MobileError::StorageError(format!("Failed to serialize pinned keys: {}", crate::error_text::json(&e)))
             })?)
         };
 
@@ -2319,11 +2427,10 @@ impl CryptoManager {
     /// `recipient_signing_pubkey_hex`, the signing key this device CONFIRMED for them, and name
     /// `recipient_sharing_pubkey_hex`, the sharing key it confirmed. A key the server alone
     /// vouches for is never sealed to. This account's own copy (recipient = sender) is sealed
-    /// to the key its root gives, and only as a pair (docs security/post-quantum.md, section 10):
-    /// should its ML-DSA half not be made there is no seal, because a reader takes an own-copy
-    /// seal only with its half. Ok(None) when anything is missing or does not verify: the
-    /// classical wrap then goes alone, as before. A personal key slot is refused (an error):
-    /// the personal key is never sealed to anyone.
+    /// to the key its root gives, and only as a pair: should its ML-DSA half not be made there
+    /// is no seal, because a reader takes an own-copy seal only with its half. Ok(None) when
+    /// anything is missing or does not verify: the classical wrap then goes alone, as before. A
+    /// personal key slot is refused (an error): the personal key is never sealed to anyone.
     pub fn seal_circle_key_for_member(
         &self,
         circle_id: String,
@@ -2575,7 +2682,7 @@ impl CryptoManager {
             return Err(MobileError::InvalidKey);
         }
         let encrypted_bytes = hex::decode(&encrypted_key)
-            .map_err(|e| MobileError::CryptoError(format!("Hex decode failed: {}", e)))?;
+            .map_err(|_| MobileError::CryptoError("the wrapped key is not hex".to_string()))?;
         if encrypted_bytes.len() < 24 {
             return Err(MobileError::DecryptionFailed);
         }
@@ -2621,9 +2728,10 @@ impl CryptoManager {
 
     /// Should this device adopt the SERVER's copy of the account's personal
     /// key? `Adopt` only when all of these hold:
-    ///   (a) no personal key this device holds (either slot, any version,
-    ///       retired ones included, so a retired key is never adopted again)
-    ///       derives `recorded_pseudonym`;
+    ///   (a) neither a personal key in use here nor one this device gave up
+    ///       (either slot) derives `recorded_pseudonym`, so a key given up here
+    ///       is never adopted again; one kept from the server's list to read
+    ///       with (`keep_retired_personal_copy`) doesn't count;
     ///   (b) the server's copy does;
     ///   (c) the copy's wrap signature verifies under this account's OWN
     ///       signing key, the one this device holds. The server echoes no
@@ -3096,6 +3204,101 @@ impl CryptoManager {
             }
             _ => P::Keep,
         }
+    }
+
+    /// Keep a personal key the account has replaced, to read with only, from one
+    /// of the copies the server lists as retired (`GET
+    /// /api/v1/users/me/self-key/retired`). A device that signs in after the
+    /// replacement gets the new key alone; what was sealed under the old one
+    /// (places, privacy zones, the account's own history, its picture's key)
+    /// opens here once that key is kept.
+    ///
+    /// The copy's fields are the ones `store_circle_key_with_seal` takes:
+    /// `encrypted_key` is the wrap's nonce and ciphertext in hex, empty, like
+    /// `sender_public_key`, for a copy that is an X-Wing seal alone.
+    /// `retired_at` is when the server says it was replaced (unix seconds).
+    /// `recorded_pseudonym` is the account's recorded pseudonym, as for
+    /// `check_personal_key_adoption`, read after the list: a key that is
+    /// recorded again by then is not taken for a replaced one.
+    ///
+    /// A copy counts only if this account signed it, under the signing key held
+    /// here or that of the restored identity that opens it. A seal counts only
+    /// with both halves of its signature, and once this account's
+    /// post-quantum-only statement is kept here, only such a seal does. The copy
+    /// has to open with the keys this device holds, and the recorded key has to
+    /// be the personal key in use in every slot that holds one (the nil UUID,
+    /// and track-android's "self"). Each of those slots gets the key, in this
+    /// one call.
+    ///
+    /// The kept key is never in use, sealed under, signed, published or handed
+    /// on. It isn't one this device gave up either: if the account goes back to
+    /// it, `adopt_personal_key` takes it. At most 50 are kept; past that, the
+    /// one replaced longest ago goes. They are stored and cleared with the other
+    /// keys.
+    ///
+    /// Call it for each copy listed, newest first, once the published copy is
+    /// stored or adopted in every slot the app uses, and again at every start:
+    /// for a key held already it changes nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn keep_retired_personal_copy(
+        &self,
+        user_id: String,
+        encrypted_key: String,
+        sender_public_key: String,
+        key_version: i32,
+        wrap_signature_hex: Option<String>,
+        pq_wrap_hex: Option<String>,
+        pq_wrap_signature_hex: Option<String>,
+        pq_wrap_signature_mldsa_hex: Option<String>,
+        retired_at: i64,
+        recorded_pseudonym: String,
+    ) -> RetiredCopyKeep {
+        if canonical_id("user_id", &user_id).is_err() || !(1..=1_000_000).contains(&key_version) {
+            return RetiredCopyKeep::Refused;
+        }
+        let recorded = recorded_pseudonym.trim().to_ascii_lowercase();
+        // Asked here so that a device that can't take a copy opens none; what
+        // decides is the same question under the lock the key is filed with.
+        let ready = {
+            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
+            slots_on_the_recorded_key(&keys, &user_id, &recorded).is_some()
+        };
+        if !ready || self.store_unreadable() || self.signing_public_key_hex().is_err() {
+            return RetiredCopyKeep::NotYet;
+        }
+        let key = match self.open_retired_copy(
+            &user_id,
+            &encrypted_key,
+            &sender_public_key,
+            key_version,
+            wrap_signature_hex.as_deref().unwrap_or(""),
+            pq_wrap_hex.as_deref().unwrap_or(""),
+            pq_wrap_signature_hex.as_deref().unwrap_or(""),
+            pq_wrap_signature_mldsa_hex.as_deref().unwrap_or(""),
+        ) {
+            RetiredCopyKey::Opened(key) => key,
+            RetiredCopyKey::Closed => return RetiredCopyKeep::CannotOpen,
+            RetiredCopyKey::Refused => {
+                tracing::warn!(
+                    "keep_retired_personal_copy: refusing a retired copy that is malformed or not signed by this account as it has to be"
+                );
+                return RetiredCopyKeep::Refused;
+            }
+        };
+        #[cfg(test)]
+        if let Some(meanwhile) = BEFORE_KEEPING.with(|hook| hook.borrow_mut().take()) {
+            meanwhile();
+        }
+        let (kept, changed) = self.file_retired_key(&user_id, &recorded, &key, retired_at);
+        if changed {
+            if let Err(e) = self.persist_keys() {
+                tracing::warn!("Failed to persist keys after keeping a replaced personal key: {}", e);
+            }
+        }
+        if kept == RetiredCopyKeep::Added {
+            tracing::info!("keep_retired_personal_copy: keeping a replaced personal key to read with");
+        }
+        kept
     }
 
     pub fn personal_key_taken_on_trust(&self) -> bool {
@@ -5356,6 +5559,9 @@ impl CryptoManager {
                     keys.insert(CircleKey::of(&real_circle_id), version_map);
                 }
             }
+            if is_personal_slot(&real_circle_id) {
+                self.settle_kept_keys(&mut keys);
+            }
         }
         {
             let mut active = self.active_key_version.write().unwrap_or_else(|e| e.into_inner());
@@ -6086,7 +6292,7 @@ impl CryptoManager {
         conditions: AlertConditions,
     ) -> Result<EncryptedData, MobileError> {
         let plaintext = serde_json::to_string(&conditions)
-            .map_err(|e| MobileError::CryptoError(format!("Failed to serialize conditions: {}", e)))?;
+            .map_err(|e| MobileError::CryptoError(format!("Failed to serialize conditions: {}", crate::error_text::json(&e))))?;
 
         self.encrypt_data(circle_id, plaintext)
     }
@@ -6103,7 +6309,7 @@ impl CryptoManager {
         let plaintext = self.decrypt_data(circle_id, encrypted_conditions)?;
 
         serde_json::from_str(&plaintext)
-            .map_err(|e| MobileError::CryptoError(format!("Failed to parse conditions: {}", e)))
+            .map_err(|e| MobileError::CryptoError(format!("Failed to parse conditions: {}", crate::error_text::json(&e))))
     }
 
     /// Evaluate place alert conditions client-side
@@ -6112,10 +6318,10 @@ impl CryptoManager {
     /// and current state. `is_arrival = false` means a departure event;
     /// `current_time_ms` is milliseconds since the Unix epoch.
     ///
-    /// ⚠️ The Pingolin apps do not call this: each client evaluates place alerts
+    /// The Pingolin apps do not call this: each client evaluates place alerts
     /// with its own rules (`PlaceAlertRules` in the Track Android and iOS apps,
-    /// and a TypeScript copy in the web client). Do not wire new rules in here
-    /// expecting the clients to pick them up; they will not.
+    /// and a TypeScript copy in the web client). A rule added here reaches none
+    /// of them.
     ///
     /// This crate cannot reach the web client at all: there is no `wasm32`
     /// target and no `wasm-bindgen` (see `Cargo.toml`: `crate-type` is
@@ -6688,8 +6894,7 @@ impl CryptoManager {
             .and_then(|r| r.mldsa_pubkey_hex.clone())
     }
 
-    /// A member's post-quantum-only statement for Track (D8; docs security/post-quantum.md,
-    /// section 10d), verified and kept for good.
+    /// A member's post-quantum-only statement for Track, verified and kept for good.
     ///
     /// An account can sign a one-way statement: keys for it travel only as seals that stand
     /// alone, and its signatures count only as pairs. This takes the statement's two signatures
@@ -6707,7 +6912,9 @@ impl CryptoManager {
     /// keys (so the new identity has made no statement), and an entry that does not read is
     /// left as it is (`Unreadable`).
     ///
-    /// Nothing acts on a kept statement yet (10f, step 4): this only keeps it.
+    /// Once kept, the member is held to it on this device: a key is sealed only to the X-Wing key
+    /// the statement names, a key not held yet is taken from them only as a seal signed by both
+    /// halves, and their membership statements and heads count only as pairs.
     pub fn keep_member_pq_only(
         &self,
         circle_id: String,
@@ -6776,7 +6983,8 @@ impl CryptoManager {
     /// This account's OWN post-quantum-only statement for Track, as `/auth/me` serves it
     /// (base64), verified under the keys this device holds itself (its signing and sharing
     /// keys, and the X-Wing and ML-DSA keys its root gives) and kept like a member's.
-    /// `NotPinned` until those keys are all here. Nothing acts on it yet (10f, step 4).
+    /// `NotPinned` until those keys are all here. Once kept, this account is held to pairs
+    /// on this device: a membership statement, a record or a head it cannot sign as one is refused.
     pub fn keep_own_pq_only(
         &self,
         user_id: String,
@@ -7115,10 +7323,7 @@ impl CryptoManager {
     ) -> Result<u32, MobileError> {
         let export: ExportedMemberPins = serde_json::from_str(&exported_pins)?;
         if export.format != MEMBER_PINS_EXPORT_FORMAT {
-            return Err(MobileError::InvalidInput(format!(
-                "unknown member pin export format: {}",
-                export.format
-            )));
+            return Err(MobileError::InvalidInput("unknown member pin export format".to_string()));
         }
         let owner = canonical_id("owner_user_id", &owner_user_id)?;
         if canonical_id("owner_user_id", &export.owner_user_id).ok().as_ref() != Some(&owner) {
@@ -7696,9 +7901,9 @@ impl CryptoManager {
         };
 
         let nonce_bytes = hex::decode(nonce_hex)
-            .map_err(|e| MobileError::CryptoError(format!("Invalid nonce hex: {}", e)))?;
+            .map_err(|_| MobileError::CryptoError("the nonce is not hex".to_string()))?;
         let encrypted_bytes = hex::decode(encrypted_key_hex)
-            .map_err(|e| MobileError::CryptoError(format!("Invalid key hex: {}", e)))?;
+            .map_err(|_| MobileError::CryptoError("the encrypted key is not hex".to_string()))?;
 
         if nonce_bytes.len() != 24 {
             return Err(MobileError::CryptoError("Invalid nonce length".to_string()));
@@ -7983,7 +8188,13 @@ impl CryptoManager {
             return true;
         }
         let Ok(signing) = self.signing_public_key_hex() else { return false };
-        let named = format!(":{}", signing.to_ascii_lowercase());
+        self.pq_only_kept_as(&signing)
+    }
+
+    /// Whether a post-quantum-only statement is kept here for the identity that
+    /// signs with this key (hex).
+    fn pq_only_kept_as(&self, signing_hex: &str) -> bool {
+        let named = format!(":{}", signing_hex.to_ascii_lowercase());
         let pins = self.pinned_keys.read().unwrap_or_else(|e| e.into_inner());
         pins.keys().any(|key| key.starts_with(PQ_ONLY_MARK_PREFIX) && key.ends_with(&named))
     }
@@ -8231,11 +8442,11 @@ impl CryptoManager {
         let stored_pins = pinned_keys_json
             .map(|pins_json| serde_json::from_str::<HashMap<String, PinRecord>>(pins_json))
             .transpose()
-            .map_err(|e| MobileError::StorageError(format!("Invalid pinned keys JSON: {}", e)))?;
+            .map_err(|e| MobileError::StorageError(format!("Invalid pinned keys JSON: {}", crate::error_text::json(&e))))?;
         // On-disk layout: circle_id -> { version -> base64_key }
         let versioned_keys: HashMap<String, HashMap<String, String>> =
             serde_json::from_str(circle_keys_json)
-                .map_err(|e| MobileError::StorageError(format!("Invalid circle keys JSON: {}", e)))?;
+                .map_err(|e| MobileError::StorageError(format!("Invalid circle keys JSON: {}", crate::error_text::json(&e))))?;
         let mut unread_marks = Vec::new();
         if let Some(all) = stored_pins {
             {
@@ -8249,6 +8460,9 @@ impl CryptoManager {
                         let mut held = self.personal_provenance.write().unwrap_or_else(|e| e.into_inner());
                         held.taken_on_trust.extend(provenance.taken_on_trust);
                         held.last_adoption = held.last_adoption.max(provenance.last_adoption);
+                        for (fingerprint, retired_at) in provenance.kept {
+                            held.note_kept(fingerprint, retired_at);
+                        }
                         let mut held_circles = self.circle_provenance.write().unwrap_or_else(|e| e.into_inner());
                         held_circles.taken_on_trust.extend(circle_provenance.taken_on_trust);
                         held_circles.via_previous_identity.extend(circle_provenance.via_previous_identity);
@@ -8354,6 +8568,10 @@ impl CryptoManager {
                 (mark, held)
             })
             .collect();
+        // The keys and the marks are two entries in the device's store. If the
+        // app stopped between writing them while a kept key came into use, that
+        // key is in use here and still marked as kept.
+        self.settle_kept_keys(&mut keys);
         drop(active_versions);
         drop(keys);
         if !unreadable.is_empty() {
@@ -8567,7 +8785,7 @@ impl CryptoManager {
     fn merge_stored_keys(&self, stored: StoredKeyData) -> Result<(), MobileError> {
         let stored_bytes = Zeroizing::new(
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &stored.private_key)
-                .map_err(|e| MobileError::StorageError(format!("the stored identity key doesn't decode: {}", e)))?,
+                .map_err(|_| MobileError::StorageError("the stored identity key is not base64".to_string()))?,
         );
         // Nor one that isn't 32 bytes (a half-written store): no other identity.
         if stored_bytes.len() != 32 {
@@ -9434,7 +9652,7 @@ fn uuid_to_16_bytes(uuid_str: &str) -> Result<[u8; 16], MobileError> {
     // Accept hyphenated, unhyphenated, and braced forms: the standard
     // `uuid::Uuid::parse_str` handles all three.
     let parsed = uuid::Uuid::parse_str(uuid_str)
-        .map_err(|e| MobileError::InvalidInput(format!("Invalid UUID '{}': {}", uuid_str, e)))?;
+        .map_err(|_| MobileError::InvalidInput("an id is not a UUID".to_string()))?;
     Ok(*parsed.as_bytes())
 }
 
@@ -9838,17 +10056,17 @@ fn is_within_time_window(
 
 /// Decode a string that might be hex or base64 encoded.
 ///
-/// # Why dual-format support exists
-/// The server returns hex-encoded nonces and ciphertexts, while the
-/// mobile SDK's own encryption functions produce base64-encoded output. During key
-/// wrapping and location decryption, both formats must be accepted. Some hex strings
-/// are also valid base64 (e.g. "deadbeef" decodes as both), so we disambiguate by
-/// preferring the decoding that produces a cryptographically valid length (24 bytes
-/// for XChaCha20-Poly1305 nonces, 32 bytes for keys).
+/// The server returns hex-encoded nonces and ciphertexts, while the mobile
+/// SDK's own encryption functions produce base64-encoded output. During key
+/// wrapping and location decryption, both formats must be accepted. Some
+/// hex strings are also valid base64 (e.g. "deadbeef" decodes as both), so
+/// we disambiguate by preferring the decoding that produces a
+/// cryptographically valid length (24 bytes for XChaCha20-Poly1305 nonces,
+/// 32 bytes for keys).
 ///
-/// # Callers must still validate lengths
-/// This function only decodes; callers check the returned Vec length against expected
-/// crypto sizes (see the `!= 24` / `!= 32` guards at each call site).
+/// This function only decodes; callers check the returned Vec length against
+/// expected crypto sizes (see the `!= 24` / `!= 32` guards at each call
+/// site).
 fn decode_flexible(input: &str) -> Result<Vec<u8>, MobileError> {
     // Try both decodings and pick the one that produces a crypto-valid length.
     // Server returns hex-encoded data; SDK uses base64. Some hex strings are
@@ -15881,22 +16099,7 @@ impl CryptoManager {
         if recorded.is_empty() {
             return V::NothingRecorded;
         }
-        let (in_use_matches, retired_matches) = {
-            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
-            let mut found = (false, false);
-            for slot in [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT] {
-                for (version, key) in keys.get(&CircleKey::of(&slot)).into_iter().flatten() {
-                    if user_pseudonym_for_key(key, user_id).as_deref() == Some(recorded.as_str()) {
-                        if *version >= 1 {
-                            found.0 = true;
-                        } else {
-                            found.1 = true;
-                        }
-                    }
-                }
-            }
-            found
-        };
+        let (in_use_matches, retired_matches) = self.holds_the_recorded_key(user_id, &recorded);
         if in_use_matches {
             return V::OwnCopyMatches;
         }
@@ -15917,15 +16120,7 @@ impl CryptoManager {
         let Some(key) = self.open_xwing_seal_on_trust(seal_hex, user_id, PERSONAL_KEY_ID, key_version) else {
             return V::CannotOpen;
         };
-        let served_is_retired = {
-            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
-            [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT].iter().any(|slot| {
-                keys.get(&CircleKey::of(slot)).map_or(false, |versions| {
-                    versions.iter().any(|(version, held)| *version < 1 && ct_eq(held, &key[..]))
-                })
-            })
-        };
-        if served_is_retired {
+        if self.gave_up_personal_key(&key[..]) {
             return V::RetiredKey;
         }
         if user_pseudonym_for_key(&key[..], user_id).as_deref() != Some(recorded.as_str()) {
@@ -16373,10 +16568,10 @@ impl CryptoManager {
         // Decrypt the circle key
         let encrypted_bytes = match hex::decode(&encrypted_key) {
             Ok(bytes) => bytes,
-            Err(e) => {
+            Err(_) => {
                 tracing::error!("store_circle_key failed: hex decode error");
-                tracing::debug!("store_circle_key hex decode failed for circle_id: {}: {}", circle_id, e);
-                return Err(MobileError::CryptoError(format!("Hex decode failed: {}", e)));
+                tracing::debug!("store_circle_key hex decode failed for circle_id: {}", circle_id);
+                return Err(MobileError::CryptoError("the wrapped key is not hex".to_string()));
             }
         };
         // SECURITY: Do NOT log ciphertext sizes (reveals encryption format)
@@ -16777,7 +16972,7 @@ impl CryptoManager {
         //
         // Decided and applied under one write lock, so two imports of the same
         // version cannot both pass the check. Lock order: circle_keys, then
-        // unconfirmed_rotations.
+        // unconfirmed_rotations or personal_provenance.
         // What a personal key is called in the provenance record.
         let personal_fingerprint = is_personal_slot(&circle_id).then(|| personal_key_fingerprint(&decrypted));
         let decision = {
@@ -16869,6 +17064,9 @@ impl CryptoManager {
                     }
                 }
                 insert_circle_version(&circle_id, version_map, key_version, decrypted);
+                if is_personal_slot(&circle_id) {
+                    self.settle_kept_keys(&mut keys);
+                }
             }
             decision
         };
@@ -17182,22 +17380,7 @@ impl CryptoManager {
         // (a) Every copy held here, both personal slots: one in use (version
         // >= 1) that matches means nothing to adopt; a retired one (< 1) that
         // matches means the record names a key this device gave up.
-        let (in_use_matches, retired_matches) = {
-            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
-            let mut found = (false, false);
-            for slot in [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT] {
-                for (version, key) in keys.get(&CircleKey::of(&slot)).into_iter().flatten() {
-                    if user_pseudonym_for_key(key, user_id).as_deref() == Some(recorded.as_str()) {
-                        if *version >= 1 {
-                            found.0 = true;
-                        } else {
-                            found.1 = true;
-                        }
-                    }
-                }
-            }
-            found
-        };
+        let (in_use_matches, retired_matches) = self.holds_the_recorded_key(user_id, &recorded);
         if in_use_matches {
             return V::OwnCopyMatches;
         }
@@ -17233,15 +17416,7 @@ impl CryptoManager {
             return V::CannotOpen;
         };
         // A key this device retired is never adopted again.
-        let served_is_retired = {
-            let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
-            [PERSONAL_KEY_ID, ANDROID_PERSONAL_KEY_SLOT].iter().any(|slot| {
-                keys.get(&CircleKey::of(slot)).map_or(false, |versions| {
-                    versions.iter().any(|(version, held)| *version < 1 && ct_eq(held, &key))
-                })
-            })
-        };
-        if served_is_retired {
+        if self.gave_up_personal_key(&key) {
             return V::RetiredKey;
         }
         // (b) It is the key the account's history is recorded under.
@@ -17263,6 +17438,243 @@ impl CryptoManager {
             return V::TooSoon;
         }
         V::Adopt
+    }
+
+    /// Whether a personal key held here, in either slot, is the one the
+    /// pseudonym `recorded` comes from: (one in use, one this device gave up).
+    /// A key kept from the server's list is neither. That the account replaced
+    /// it once doesn't tell which key it uses now, so it never stands in the
+    /// way of an adoption.
+    fn holds_the_recorded_key(&self, user_id: &str, recorded: &str) -> (bool, bool) {
+        // Lock order: circle_keys, then personal_provenance.
+        let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
+        let provenance = self.personal_provenance.read().unwrap_or_else(|e| e.into_inner());
+        let mut found = (false, false);
+        for (version, key) in personal_slots().iter().filter_map(|slot| keys.get(slot)).flatten() {
+            if user_pseudonym_for_key(key, user_id).as_deref() != Some(recorded) {
+                continue;
+            }
+            if *version >= 1 {
+                found.0 = true;
+            } else if !provenance.is_kept(key) {
+                found.1 = true;
+            }
+        }
+        found
+    }
+
+    /// Whether `key` is a personal key this device gave up, in either slot. One
+    /// kept from the server's list isn't (`holds_the_recorded_key`).
+    fn gave_up_personal_key(&self, key: &[u8]) -> bool {
+        // Lock order: circle_keys, then personal_provenance.
+        let keys = self.circle_keys.read().unwrap_or_else(|e| e.into_inner());
+        let provenance = self.personal_provenance.read().unwrap_or_else(|e| e.into_inner());
+        !provenance.is_kept(key)
+            && personal_slots()
+                .iter()
+                .filter_map(|slot| keys.get(slot))
+                .flatten()
+                .any(|(version, held)| *version < 1 && ct_eq(held, key))
+    }
+
+    /// A key that comes into use is no longer one kept to read with: the account
+    /// went back to it. Its mark goes, and so do its entries below version 1, in
+    /// both slots, so what is in use in one is held as replaced in neither. A
+    /// key this device gave up itself has no mark, and keeps its entry. Called
+    /// where a personal key comes into use, with the lock it is filed under.
+    /// Lock order: circle_keys, then personal_provenance.
+    fn settle_kept_keys(&self, keys: &mut HashMap<CircleKey, HashMap<i32, Zeroizing<Vec<u8>>>>) {
+        let mut provenance = self.personal_provenance.write().unwrap_or_else(|e| e.into_inner());
+        if provenance.kept.is_empty() {
+            return;
+        }
+        let in_use: Vec<Zeroizing<Vec<u8>>> = personal_slots()
+            .iter()
+            .filter_map(|slot| keys.get(slot))
+            .flatten()
+            .filter(|(version, _)| **version >= 1)
+            .map(|(_, key)| key.clone())
+            .collect();
+        for key in in_use {
+            if provenance.kept.remove(&personal_key_fingerprint(&key)).is_none() {
+                continue;
+            }
+            for slot in personal_slots() {
+                if let Some(versions) = keys.get_mut(&slot) {
+                    versions.retain(|version, held| *version >= 1 || !ct_eq(held, &key));
+                }
+            }
+        }
+    }
+
+    /// The key of a retired personal copy (`keep_retired_personal_copy`). It can
+    /// come as a classical wrap, as an X-Wing seal, or as both. Each counts by
+    /// itself, and only as signed by this account; two that count and hold
+    /// different keys are a tampered row. No wrap counts for an account held to
+    /// pairs: it signs none.
+    #[allow(clippy::too_many_arguments)]
+    fn open_retired_copy(
+        &self,
+        user_id: &str,
+        encrypted_key: &str,
+        sender_public_key: &str,
+        key_version: i32,
+        wrap_signature_hex: &str,
+        seal_hex: &str,
+        seal_signature_hex: &str,
+        seal_mldsa_hex: &str,
+    ) -> RetiredCopyKey {
+        use RetiredCopyKey::{Closed, Opened, Refused};
+        let by_wrap = if encrypted_key.is_empty() || self.own_held_to_pairs() {
+            Refused
+        } else {
+            self.open_retired_wrap(user_id, encrypted_key, sender_public_key, key_version, wrap_signature_hex)
+        };
+        let by_seal = if seal_hex.is_empty() {
+            Refused
+        } else {
+            self.open_retired_seal(user_id, seal_hex, seal_signature_hex, seal_mldsa_hex, key_version)
+        };
+        match (by_wrap, by_seal) {
+            (Opened(wrapped), Opened(sealed)) if !ct_eq(&wrapped, &sealed) => Refused,
+            (Opened(key), _) | (_, Opened(key)) => Opened(key),
+            (Closed, _) | (_, Closed) => Closed,
+            (Refused, Refused) => Refused,
+        }
+    }
+
+    /// The key in a retired copy's classical wrap. Signed under this account's
+    /// own signing key, it counts whichever identity held here opens it. Signed
+    /// under a restored identity's, only if that very identity opens it, as in
+    /// `store_circle_key`: whoever holds an old signing key can't plant a key
+    /// for the current identity, or for another restored one.
+    fn open_retired_wrap(
+        &self,
+        user_id: &str,
+        encrypted_key: &str,
+        sender_public_key: &str,
+        key_version: i32,
+        signature_hex: &str,
+    ) -> RetiredCopyKey {
+        use RetiredCopyKey::{Closed, Opened, Refused};
+        let (Ok(sender), Ok(wrap)) = (decode_flexible(sender_public_key), hex::decode(encrypted_key)) else {
+            return Refused;
+        };
+        let Ok(sender) = <[u8; 32]>::try_from(sender) else { return Refused };
+        let Some((nonce, ciphertext)) = wrap.split_first_chunk::<24>() else { return Refused };
+        let sender_public = PublicKey::from(sender);
+        if signature_hex.is_empty() || reject_small_order_public(&sender_public).is_err() {
+            return Refused;
+        }
+        let signed_by = |signer_hex: &str| {
+            matches!(
+                self.wrap_sig_verifies_either_domain(
+                    signer_hex, signature_hex, user_id, user_id, PERSONAL_KEY_ID, key_version as u32,
+                    &hex::encode(sender), &hex::encode(nonce), &hex::encode(ciphertext),
+                ),
+                Ok(true)
+            )
+        };
+        let signed_by_us = self.signing_public_key_hex().map_or(false, |own| signed_by(&own));
+        if let Ok(key) = self.open_circle_key_wrap(&sender, nonce, ciphertext, false) {
+            return if signed_by_us { Opened(key) } else { Refused };
+        }
+        let Some((key, identity)) = self.unwrap_with_previous_identity(&sender_public, nonce, ciphertext) else {
+            return Closed;
+        };
+        let bound = self.previous_signing_keys.read().unwrap_or_else(|e| e.into_inner()).get(&identity).map(hex::encode);
+        let signed_by_it = bound.map_or(false, |signer| signed_by(&signer) && !self.pq_only_kept_as(&signer));
+        if key.len() == 32 && (signed_by_us || signed_by_it) {
+            Opened(key)
+        } else {
+            Refused
+        }
+    }
+
+    /// The key in a retired copy's X-Wing seal: signed by both halves, under
+    /// this account's own keys if its root opens it, else under a restored
+    /// identity's, with the ML-DSA key of the very root that opens it, as in
+    /// `store_circle_key_with_seal`.
+    fn open_retired_seal(
+        &self,
+        user_id: &str,
+        seal_hex: &str,
+        signature_hex: &str,
+        mldsa_hex: &str,
+        key_version: i32,
+    ) -> RetiredCopyKey {
+        use RetiredCopyKey::{Closed, Opened, Refused};
+        if signature_hex.is_empty() || mldsa_hex.trim().is_empty() {
+            return Refused;
+        }
+        let own_signing_hex = self.signing_public_key_hex().ok();
+        if let Some(key) = self.open_xwing_wrap(
+            seal_hex, signature_hex, Some(mldsa_hex), own_signing_hex.as_deref(), user_id, user_id, PERSONAL_KEY_ID, key_version,
+        ) {
+            return Opened(Zeroizing::new(key.to_vec()));
+        }
+        // It opens with this account's root, but its signature doesn't verify.
+        if self.open_xwing_seal_on_trust(seal_hex, user_id, PERSONAL_KEY_ID, key_version).is_some() {
+            return Refused;
+        }
+        let Some((key, kem, mldsa_key)) = self.open_xwing_seal_with_earlier_root(seal_hex, user_id, PERSONAL_KEY_ID, key_version)
+        else {
+            return Closed;
+        };
+        let signers: Vec<String> =
+            self.previous_signing_keys.read().unwrap_or_else(|e| e.into_inner()).values().map(hex::encode).collect();
+        let signed = mldsa_key.is_some()
+            && signers.iter().any(|signer| {
+                Self::xwing_seal_signed_for(
+                    seal_hex, signature_hex, Some(mldsa_hex), mldsa_key.as_ref(), signer, user_id, user_id, PERSONAL_KEY_ID,
+                    key_version, &kem,
+                )
+            });
+        if signed {
+            Opened(Zeroizing::new(key.to_vec()))
+        } else {
+            Refused
+        }
+    }
+
+    /// `keep_retired_personal_copy`'s write: files `key`, which this account
+    /// signed as its personal key and has replaced, to read with in every
+    /// personal slot that holds a key. What was done, and whether there is
+    /// something to store.
+    ///
+    /// Decided and done under the one lock the keys are written with. The key in
+    /// use in each slot is the recorded one at this moment, whatever was adopted
+    /// since the copy was opened, so the recorded key is held already and never
+    /// filed as a replaced one. And a sign-out leaves no slot to file it in.
+    fn file_retired_key(&self, user_id: &str, recorded: &str, key: &[u8], retired_at: i64) -> (RetiredCopyKeep, bool) {
+        // Lock order: circle_keys, personal_provenance, unreadable_circle_keys.
+        let mut keys = self.circle_keys.write().unwrap_or_else(|e| e.into_inner());
+        let Some(slots) = slots_on_the_recorded_key(&keys, user_id, recorded) else {
+            return (RetiredCopyKeep::NotYet, false);
+        };
+        let lacking: Vec<&CircleKey> =
+            slots.iter().filter(|slot| !keys[*slot].values().any(|held| ct_eq(held, key))).collect();
+        let mut provenance = self.personal_provenance.write().unwrap_or_else(|e| e.into_inner());
+        let held_nowhere = lacking.len() == slots.len();
+        if held_nowhere && !make_room_for_a_kept_key(&mut keys, &mut provenance, retired_at) {
+            return (RetiredCopyKeep::Refused, false);
+        }
+        // A key held in one slot only keeps what it is there: one this device
+        // gave up itself gets no mark.
+        let noted = (held_nowhere || provenance.is_kept(key)) && provenance.note_kept(personal_key_fingerprint(key), retired_at);
+        if lacking.is_empty() {
+            return (RetiredCopyKeep::AlreadyHeld, noted);
+        }
+        let unreadable = self.unreadable_circle_keys.read().unwrap_or_else(|e| e.into_inner());
+        for slot in lacking {
+            let versions = keys.entry(slot.clone()).or_default();
+            // Below the stored copies that didn't read too: a key at the version
+            // of one would take its place in the store.
+            let unread = unreadable.get(slot).into_iter().flat_map(|copies| copies.keys()).filter_map(|name| unreadable_version(name));
+            let below = unread.filter(|version| *version < 1).min().map_or(0, |lowest| lowest.saturating_sub(1));
+            versions.insert(next_retired_version(versions).min(below), Zeroizing::new(key.to_vec()));
+        }
+        (RetiredCopyKeep::Added, true)
     }
 }
 
@@ -18544,6 +18956,1085 @@ mod previous_identity_tests {
         // Account key material must not outlive the session on a shared device.
         assert_eq!(cm.previous_identity_count(), 0);
     }
+
+    /// Personal keys the account has replaced, kept from the server's list of
+    /// retired copies to read with (`keep_retired_personal_copy`).
+    mod replaced_personal_keys {
+        use super::*;
+        use crate::types::RetiredCopyKeep as Keep;
+
+        const ROOT: [u8; 32] = [6; 32];
+        /// The nil UUID's slot, and track-android's.
+        const NIL: &str = PERSONAL_KEY_ID;
+        const SELF: &str = ANDROID_PERSONAL_KEY_SLOT;
+        const PICTURE: &str = "55555555-5555-4555-8555-555555555555";
+
+        fn b64(bytes: &[u8]) -> String {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        }
+
+        /// A personal copy as the server keeps it, and the account's pseudonym
+        /// under the key in it.
+        #[derive(Clone)]
+        struct OwnCopy {
+            encrypted_key: String,
+            sender_public_key: String,
+            wrap_signature: Option<String>,
+            seal: Option<(String, String, Option<String>)>,
+            pseudonym: String,
+        }
+
+        impl OwnCopy {
+            /// What `cm` publishes of the key it holds under `held_under`.
+            fn published(cm: &CryptoManager, held_under: &str) -> Self {
+                let copy = cm.publishable_personal_key(held_under.into(), USER.into()).unwrap();
+                OwnCopy {
+                    encrypted_key: format!("{}{}", copy.encrypted_key.nonce, copy.encrypted_key.ciphertext),
+                    sender_public_key: copy.ephemeral_public_key,
+                    wrap_signature: Some(copy.wrap_signature),
+                    seal: copy.pq_wrap_hex.zip(copy.pq_wrap_signature_hex).map(|(seal, by)| (seal, by, copy.pq_wrap_signature_mldsa_hex)),
+                    pseudonym: copy.user_pseudonym,
+                }
+            }
+
+            /// A classical wrap of `key` to `to`, signed by `signer`.
+            fn wrap(key: &[u8; 32], to: &StaticSecret, signer: Option<&SigningKey>) -> Self {
+                let (encrypted_key, sender_public_key, wrap_signature) =
+                    labelled_wrap(USER, NIL, 1, key, &PublicKey::from(to), signer);
+                let pseudonym = user_pseudonym_for_key(key, USER).unwrap();
+                OwnCopy { encrypted_key, sender_public_key, wrap_signature, seal: None, pseudonym }
+            }
+
+            /// An X-Wing seal of `key` to `root`'s key, signed by `signer` and by
+            /// `half_by`'s ML-DSA key.
+            fn sealed(key: &[u8; 32], root: &[u8; 32], signer: &SigningKey, half_by: &[u8; 32]) -> Self {
+                use pingolin_crypto::pq_wrap::{
+                    seal_circle_key, xwing_wrap_signature_digest, DOMAIN_CIRCLE_MEMBER_WRAP_XWING, PERSONAL_KEY_COPY_XWING_CONTEXT,
+                };
+                let (nil, me) = ([0u8; 16], uuid_to_16_bytes(USER).unwrap());
+                let kem = pingolin_crypto::pq::derive_account_xwing_secret(root).public_key();
+                let seal = seal_circle_key(&kem, key, PERSONAL_KEY_COPY_XWING_CONTEXT, &nil, 1, &me).unwrap();
+                let digest = xwing_wrap_signature_digest(DOMAIN_CIRCLE_MEMBER_WRAP_XWING, &me, &me, Some(&nil), None, 1, &seal, &kem);
+                let half = pingolin_crypto::pq_sig::derive_account_mldsa_secret(half_by).sign(&digest).unwrap();
+                OwnCopy {
+                    encrypted_key: String::new(),
+                    sender_public_key: String::new(),
+                    wrap_signature: None,
+                    seal: Some((hex::encode(&seal), hex::encode(signer.sign(&digest).to_bytes()), Some(hex::encode(half)))),
+                    pseudonym: user_pseudonym_for_key(key, USER).unwrap(),
+                }
+            }
+
+            fn wrap_alone(&self) -> Self {
+                OwnCopy { seal: None, ..self.clone() }
+            }
+
+            fn seal_alone(&self) -> Self {
+                OwnCopy { encrypted_key: String::new(), sender_public_key: String::new(), wrap_signature: None, ..self.clone() }
+            }
+
+            /// This copy with `other`'s seal beside its wrap.
+            fn beside_the_seal_of(&self, other: &OwnCopy) -> Self {
+                OwnCopy { seal: other.seal.clone(), ..self.clone() }
+            }
+
+            /// This copy with `half` for its seal signature's ML-DSA half.
+            fn with_half(&self, half: Option<&str>) -> Self {
+                let (seal, by, _) = self.seal.clone().unwrap();
+                OwnCopy { seal: Some((seal, by, half.map(str::to_string))), ..self.clone() }
+            }
+        }
+
+        /// A device of the account, signed in: its identity and its root.
+        fn device(a: &ResetAccount) -> Arc<CryptoManager> {
+            let cm = device_after(a);
+            cm.import_pq_root(b64(&ROOT)).unwrap();
+            cm
+        }
+
+        /// A new personal key made on `cm` over the one in use, as an app
+        /// replaces it: the copy it publishes.
+        fn replace(cm: &CryptoManager) -> OwnCopy {
+            let creation = cm.prepare_circle_creation().unwrap();
+            let copy = OwnCopy::published(cm, &creation.temp_circle_id);
+            cm.finalize_circle_creation(creation.temp_circle_id, NIL.into()).unwrap();
+            copy
+        }
+
+        /// The published copy taken at a sign-in.
+        fn take(cm: &CryptoManager, copy: &OwnCopy) {
+            let seal = copy.seal.clone();
+            cm.store_circle_key_with_seal(
+                NIL.into(), copy.encrypted_key.clone(), copy.sender_public_key.clone(), 1, USER.into(), USER.into(),
+                copy.wrap_signature.clone(), None, seal.as_ref().map(|s| s.0.clone()), seal.as_ref().map(|s| s.1.clone()),
+                seal.and_then(|s| s.2),
+            )
+            .unwrap();
+        }
+
+        fn adopt(cm: &CryptoManager, copy: &OwnCopy) -> PersonalKeyVerdict {
+            if copy.encrypted_key.is_empty() {
+                let (seal, by, half) = copy.seal.clone().unwrap();
+                return cm.adopt_personal_key_from_seal(USER.into(), seal, by, 1, copy.pseudonym.clone(), half).unwrap();
+            }
+            cm.adopt_personal_key(
+                USER.into(), copy.encrypted_key.clone(), copy.sender_public_key.clone(), 1, copy.wrap_signature.clone(),
+                copy.pseudonym.clone(),
+            )
+            .unwrap()
+        }
+
+        /// `copy`, replaced at `at`, offered to `cm` while `recorded` is the
+        /// account's recorded pseudonym.
+        fn keep(cm: &CryptoManager, copy: &OwnCopy, at: i64, recorded: &str) -> Keep {
+            let seal = copy.seal.clone();
+            cm.keep_retired_personal_copy(
+                USER.into(), copy.encrypted_key.clone(), copy.sender_public_key.clone(), 1, copy.wrap_signature.clone(),
+                seal.as_ref().map(|s| s.0.clone()), seal.as_ref().map(|s| s.1.clone()), seal.and_then(|s| s.2), at, recorded.into(),
+            )
+        }
+
+        /// Everything a personal slot holds, by version.
+        fn slot(cm: &CryptoManager, slot: &str) -> BTreeMap<i32, Vec<u8>> {
+            cm.circle_keys.read().unwrap().get(&CircleKey::of(slot)).into_iter().flatten().map(|(v, key)| (*v, key.to_vec())).collect()
+        }
+
+        fn slots(cm: &CryptoManager) -> [BTreeMap<i32, Vec<u8>>; 2] {
+            [slot(cm, NIL), slot(cm, SELF)]
+        }
+
+        fn marks(cm: &CryptoManager) -> usize {
+            cm.personal_provenance.read().unwrap().kept.len()
+        }
+
+        fn in_use(cm: &CryptoManager) -> Vec<u8> {
+            cm.personal_key_in_use().unwrap().to_vec()
+        }
+
+        /// The key in `copy`, held below version 1 in `slot_id`.
+        fn retired(cm: &CryptoManager, slot_id: &str, copy: &OwnCopy) -> bool {
+            slot(cm, slot_id).iter().any(|(v, key)| *v < 1 && user_pseudonym_for_key(key, USER).as_deref() == Some(copy.pseudonym.as_str()))
+        }
+
+        fn a_position() -> Location {
+            Location {
+                latitude: 52.5, longitude: 13.25, altitude: None, speed: None, heading: None, accuracy: Some(8.0),
+                timestamp: 1_700_000_000_000, battery_level: None, is_charging: None, zone_locked: None,
+            }
+        }
+
+        /// One of each thing the apps seal under the personal key and read back.
+        struct Sealed {
+            place: KeyWrap,
+            zones: EncryptedData,
+            position: EnvelopeEncryptedLocation,
+            alert: EncryptedData,
+            picture: AvatarKeyWrap,
+        }
+
+        /// Sealed on `cm`: a place under `places_slot`, the rest under the nil UUID.
+        fn seal_each(cm: &CryptoManager, places_slot: &str) -> Sealed {
+            Sealed {
+                place: cm.wrap_place_key(places_slot.into(), cm.generate_place_key(), USER.into(), String::new()).unwrap(),
+                zones: cm.encrypt_data_v2(NIL.into(), "home".into(), "privacy_zones".into()).unwrap(),
+                position: cm.envelope_encrypt_location_v2(a_position(), vec![NIL.into()]).unwrap(),
+                alert: cm.encrypt_data(NIL.into(), "arrived".into()).unwrap(),
+                picture: cm.wrap_avatar_key_for_self(hex::encode([0x2a; 32]), USER.into(), PICTURE.into()).unwrap(),
+            }
+        }
+
+        /// How many of the five open on `cm`.
+        fn opened(cm: &CryptoManager, sealed: &Sealed) -> usize {
+            let (place, zones, position, picture) = (&sealed.place, &sealed.zones, &sealed.position, &sealed.picture);
+            let wrap = &position.key_wraps[0];
+            [
+                cm.unwrap_place_key(place.target_id.clone(), place.wrapped_key.clone(), place.wrapped_key_nonce.clone()).is_ok(),
+                cm.decrypt_data_v2(NIL.into(), zones.clone(), "privacy_zones".into()).is_ok(),
+                cm.unwrap_and_decrypt_location_v2(
+                    NIL.into(), wrap.wrapped_key.clone(), wrap.wrapped_key_nonce.clone(), position.ciphertext.clone(),
+                    position.ciphertext_nonce.clone(),
+                )
+                .is_ok(),
+                cm.decrypt_data(NIL.into(), sealed.alert.clone()).is_ok(),
+                cm.unwrap_avatar_key_for_self(USER.into(), PICTURE.into(), picture.nonce.clone(), picture.wrapped.clone()).is_ok(),
+            ]
+            .into_iter()
+            .filter(|opens| *opens)
+            .count()
+        }
+
+        /// A device that signs in after the account replaced its personal key
+        /// holds the new key alone, and what was sealed under the old one doesn't
+        /// open there. It does once the replaced copy is kept, in whichever form
+        /// the server has it, and after a restart. The new key stays the one in
+        /// use, and a second call adds nothing.
+        #[test]
+        fn a_fresh_device_reads_what_the_replaced_personal_key_sealed() {
+            let a = reset_account();
+            let first = device(&a);
+            let old = replace(&first);
+            let sealed = seal_each(&first, NIL);
+            let new = replace(&first);
+            let new_key = in_use(&first);
+            assert_eq!(opened(&first, &sealed), 5, "the device that replaced the key reads on with the old one");
+
+            for (form, copy) in [("both", old.clone()), ("a wrap", old.wrap_alone()), ("a seal", old.seal_alone())] {
+                let store = MemStore::default();
+                let fresh = device(&a);
+                fresh.register_secure_storage(Box::new(store.clone()));
+                take(&fresh, &new);
+                assert_eq!(opened(&fresh, &sealed), 0, "{form}: the new key opens nothing sealed under the old one");
+
+                assert_eq!(keep(&fresh, &copy, 100, &new.pseudonym), Keep::Added, "{form}");
+                assert_eq!(opened(&fresh, &sealed), 5, "{form}");
+                assert_eq!(in_use(&fresh), new_key, "{form}: the new key stays in use");
+                let held = slots(&fresh);
+                assert_eq!(keep(&fresh, &copy, 100, &new.pseudonym), Keep::AlreadyHeld, "{form}: again");
+                assert_eq!(slots(&fresh), held, "{form}: nothing more");
+
+                let restarted = restart(&store);
+                assert_eq!(opened(&restarted, &sealed), 5, "{form}: after a restart");
+                assert_eq!(in_use(&restarted), new_key, "{form}: after a restart");
+                assert_eq!(slots(&restarted), held, "{form}: after a restart");
+            }
+        }
+
+        /// `cm` answers `expected` to `copy`, and nothing here changes.
+        fn refuses(cm: &CryptoManager, copy: &OwnCopy, recorded: &str, expected: Keep, why: &str) {
+            let before = slots(cm);
+            assert_eq!(keep(cm, copy, 100, recorded), expected, "{why}");
+            assert_eq!(slots(cm), before, "{why}: nothing is stored");
+            assert_eq!(marks(cm), 0, "{why}: nothing is marked");
+        }
+
+        /// A copy counts only as this account signed it: a wrap under its signing
+        /// key, a seal by both halves of its signature. The server can wrap or seal
+        /// a key of its own choosing to the account's public keys, and call it the
+        /// account's.
+        #[test]
+        fn a_copy_counts_only_as_this_account_signed_it() {
+            let a = reset_account();
+            let (me, signing) = (&a.new_sharing, &a.new_signing);
+            let stranger = crate::os_rng::random_signing_key();
+            let cm = device(&a);
+            let now = replace(&cm).pseudonym;
+            let key = [0x31; 32];
+            let refused = |copy: &OwnCopy, why: &str| refuses(&cm, copy, &now, Keep::Refused, why);
+
+            let wrap = OwnCopy::wrap(&key, me, Some(signing));
+            refused(&OwnCopy::wrap(&key, me, None), "an unsigned wrap");
+            refused(&OwnCopy { wrap_signature: Some(String::new()), ..wrap.clone() }, "a wrap with an empty signature");
+            refused(&OwnCopy::wrap(&key, me, Some(&stranger)), "a wrap someone else signed");
+            let another = OwnCopy::wrap(&[0x32; 32], me, Some(signing));
+            refused(&OwnCopy { wrap_signature: another.wrap_signature.clone(), ..wrap.clone() }, "a wrap with another wrap's signature");
+
+            let seal = OwnCopy::sealed(&key, &ROOT, signing, &ROOT);
+            for half in [None, Some(""), Some("  "), Some("00")] {
+                refused(&seal.with_half(half), "a seal without its ML-DSA half");
+            }
+            refused(&OwnCopy::sealed(&key, &ROOT, signing, &[1; 32]), "a seal with another root's ML-DSA half");
+            refused(&OwnCopy::sealed(&key, &ROOT, &stranger, &ROOT), "a seal with someone else's Ed25519 half");
+            refused(
+                &wrap.beside_the_seal_of(&OwnCopy::sealed(&[0x33; 32], &ROOT, signing, &ROOT)),
+                "a wrap and a seal of two keys, both signed",
+            );
+
+            refused(&OwnCopy { encrypted_key: String::new(), ..wrap.clone() }, "no copy at all");
+            refused(&OwnCopy { encrypted_key: "not hex".into(), ..wrap.clone() }, "a wrap that isn't hex");
+            refused(&OwnCopy { encrypted_key: "00".repeat(23), ..wrap.clone() }, "a wrap that is too short");
+            refused(&OwnCopy { sender_public_key: "00".repeat(32), ..wrap.clone() }, "a wrap from a small-order key");
+            // The version is part of what is signed, and one no device makes isn't taken even signed.
+            for (user, signed_as, version) in [("not an id", 1, 1), (USER, 1, 2), (USER, 0, 0), (USER, 1_000_001, 1_000_001)] {
+                let (wrap, sender, signature) = labelled_wrap(USER, NIL, signed_as, &key, &PublicKey::from(me), Some(signing));
+                let answer =
+                    cm.keep_retired_personal_copy(user.into(), wrap, sender, version, signature, None, None, None, 100, now.clone());
+                assert_eq!(answer, Keep::Refused, "{user} v{version}");
+            }
+            assert_eq!((slots(&cm)[0].len(), marks(&cm)), (1, 0));
+
+            // One part that counts is enough: the other is as if it weren't there.
+            let half_a_seal_beside = wrap.beside_the_seal_of(&seal.with_half(None));
+            assert_eq!(keep(&cm, &half_a_seal_beside, 100, &now), Keep::Added, "a signed wrap beside half a seal");
+            let other = device(&a);
+            let now = replace(&other).pseudonym;
+            let unsigned_beside = OwnCopy::wrap(&key, me, None).beside_the_seal_of(&seal);
+            assert_eq!(keep(&other, &unsigned_beside, 100, &now), Keep::Added, "a whole seal beside an unsigned wrap");
+        }
+
+        /// A copy made before a password reset counts under the signing key of
+        /// the restored identity that opens it, and under no other old key: an old
+        /// signing key vouches for nothing made for the current identity.
+        #[test]
+        fn a_copy_from_before_a_password_reset_counts_with_the_identity_that_opens_it() {
+            use crypto_secretbox::aead::{Aead, KeyInit};
+            let a = reset_account();
+            let old_root = [4; 32];
+            let key = [0x31; 32];
+            let wrap = OwnCopy::wrap(&key, &a.old_sharing, Some(&a.old_signing));
+            let seal = OwnCopy::sealed(&key, &old_root, &a.old_signing, &old_root);
+            // A device after the reset, on a personal key of its own.
+            let fresh = || {
+                let cm = device(&a);
+                let now = replace(&cm).pseudonym;
+                (cm, now)
+            };
+            let restore_root = |cm: &CryptoManager| {
+                let nonce = [3u8; 24];
+                let sealed = XSalsa20Poly1305::new_from_slice(&blake3::derive_key(PREVIOUS_IDENTITY_WRAP_CONTEXT, &ROOT))
+                    .unwrap()
+                    .encrypt(SalsaNonce::from_slice(&nonce), old_root.as_slice())
+                    .unwrap();
+                let sealed = SealedPreviousIdentity { nonce: b64(&nonce), ciphertext: b64(&sealed) };
+                assert_eq!(cm.import_previous_identity_roots(vec![sealed]).unwrap(), 1);
+            };
+            let stranger = crate::os_rng::random_signing_key();
+
+            let (cm, now) = fresh();
+            refuses(&cm, &wrap, &now, Keep::CannotOpen, "a wrap for an identity not restored here");
+            refuses(&cm, &seal, &now, Keep::CannotOpen, "a seal for a root not restored here");
+            restore(&cm, &a, false);
+            refuses(&cm, &wrap, &now, Keep::Refused, "restored without its signing key: nobody can tell who signed");
+            restore(&cm, &a, true);
+            for (copy, why) in [
+                (OwnCopy::wrap(&key, &a.new_sharing, Some(&a.old_signing)), "the old key signed a wrap for the current identity"),
+                (OwnCopy::sealed(&key, &ROOT, &a.old_signing, &ROOT), "the old key signed a seal to the current root"),
+                (OwnCopy::wrap(&key, &a.old_sharing, Some(&stranger)), "someone else signed a wrap for the old identity"),
+            ] {
+                refuses(&cm, &copy, &now, Keep::Refused, why);
+            }
+            assert_eq!(keep(&cm, &wrap, 100, &now), Keep::Added);
+
+            let (cm, now) = fresh();
+            restore(&cm, &a, true);
+            restore_root(&cm);
+            for (copy, why) in [
+                (OwnCopy::sealed(&key, &old_root, &a.old_signing, &ROOT), "an old seal with the current root's half"),
+                (OwnCopy::sealed(&key, &old_root, &stranger, &old_root), "an old seal with someone else's Ed25519 half"),
+                (seal.with_half(None), "an old seal without its ML-DSA half"),
+                (seal.with_half(Some("")), "an old seal with an empty ML-DSA half"),
+            ] {
+                refuses(&cm, &copy, &now, Keep::Refused, why);
+            }
+            assert_eq!(keep(&cm, &seal, 100, &now), Keep::Added);
+
+            // Signed under the account's own key, whichever identity opens it.
+            let (cm, now) = fresh();
+            restore(&cm, &a, true);
+            assert_eq!(keep(&cm, &OwnCopy::wrap(&key, &a.old_sharing, Some(&a.new_signing)), 100, &now), Keep::Added);
+
+            // The old identity was post-quantum only: its Ed25519 signature alone is nothing.
+            let (cm, now) = fresh();
+            restore(&cm, &a, true);
+            let old_signing = hex::encode(a.old_signing.verifying_key().to_bytes());
+            let statement = PinRecord { signing_pubkey_hex: old_signing.clone(), ..cm.own_pq_identity().unwrap() };
+            cm.pinned_keys.write().unwrap().insert(pq_only_mark_key(USER, &old_signing).unwrap(), statement);
+            refuses(&cm, &wrap, &now, Keep::Refused, "a wrap by an identity held to pairs");
+        }
+
+        /// Once the account's own post-quantum-only statement is kept here, a
+        /// classical wrap counts for nothing: only a seal signed by both halves.
+        #[test]
+        fn an_account_held_to_pairs_takes_only_a_seal_signed_by_both_halves() {
+            use pingolin_crypto::pq_sig::{account_pq_only_statement, derive_account_mldsa_secret, hybrid_sign, PqOnlyProduct};
+            let a = reset_account();
+            let cm = device(&a);
+            let now = replace(&cm).pseudonym;
+            let mldsa = derive_account_mldsa_secret(&ROOT);
+            let statement = account_pq_only_statement(
+                PqOnlyProduct::Track, &uuid_to_16_bytes(USER).unwrap(), PublicKey::from(&a.new_sharing).as_bytes(),
+                &pingolin_crypto::pq::derive_account_xwing_secret(&ROOT).public_key(), &mldsa.public_key().unwrap(),
+            );
+            let signing = pingolin_crypto::keys::Ed25519SecretKey::from_bytes(a.new_signing.to_bytes());
+            let pair = hybrid_sign(&signing, &mldsa, &statement).unwrap();
+            assert_eq!(cm.keep_own_pq_only(USER.into(), b64(&pair.ed25519), b64(&pair.mldsa)).unwrap(), PqOnlyKeep::Kept);
+
+            let key = [0x31; 32];
+            let wrap = OwnCopy::wrap(&key, &a.new_sharing, Some(&a.new_signing));
+            let seal = OwnCopy::sealed(&key, &ROOT, &a.new_signing, &ROOT);
+            refuses(&cm, &wrap, &now, Keep::Refused, "a signed wrap");
+            refuses(&cm, &wrap.beside_the_seal_of(&seal.with_half(None)), &now, Keep::Refused, "a signed wrap beside half a seal");
+            assert_eq!(keep(&cm, &wrap.beside_the_seal_of(&seal), 100, &now), Keep::Added, "the seal beside it");
+
+            // The same wrap, for an account that has made no statement.
+            let cm = device(&a);
+            let now = replace(&cm).pseudonym;
+            assert_eq!(keep(&cm, &wrap, 100, &now), Keep::Added);
+        }
+
+        /// A copy no key here opens adds nothing, whoever signed it, and says so,
+        /// so that the app goes on with the others.
+        #[test]
+        fn a_copy_no_key_here_opens_adds_nothing() {
+            let a = reset_account();
+            let elsewhere = crate::os_rng::random_static_secret();
+            let cm = device(&a);
+            let now = replace(&cm).pseudonym;
+            let wrap = OwnCopy::wrap(&[0x31; 32], &elsewhere, Some(&a.new_signing));
+            refuses(&cm, &wrap, &now, Keep::CannotOpen, "a wrap for another identity");
+            let seal = OwnCopy::sealed(&[0x31; 32], &[9; 32], &a.new_signing, &ROOT);
+            refuses(&cm, &seal, &now, Keep::CannotOpen, "a seal for another root");
+
+            // A device that has no root yet can't open any seal.
+            let rootless = device_after(&a);
+            let now = replace(&rootless).pseudonym;
+            let old = OwnCopy::sealed(&[0x31; 32], &ROOT, &a.new_signing, &ROOT);
+            refuses(&rootless, &old, &now, Keep::CannotOpen, "a seal with no root here");
+            rootless.import_pq_root(b64(&ROOT)).unwrap();
+            assert_eq!(keep(&rootless, &old, 100, &now), Keep::Added, "once it has one");
+        }
+
+        /// A device that holds `key` as its personal key and nothing else.
+        fn only(key: &[u8]) -> Arc<CryptoManager> {
+            let cm = manager_with(&crate::os_rng::random_static_secret());
+            for slot in [NIL, SELF] {
+                cm.circle_keys.write().unwrap().insert(CircleKey::of(slot), HashMap::from([(1, Zeroizing::new(key.to_vec()))]));
+                cm.active_key_version.write().unwrap().insert(CircleKey::of(slot), 1);
+            }
+            cm
+        }
+
+        /// A kept key is read with and never written with: whatever is sealed,
+        /// wrapped, published, signed or derived for the account comes from the key
+        /// in use, through every call and either slot.
+        #[test]
+        fn a_kept_key_is_only_read_with() {
+            let a = reset_account();
+            let first = device(&a);
+            let old = replace(&first);
+            let old_key = in_use(&first);
+            let sealed_before = seal_each(&first, NIL);
+            let new = replace(&first);
+            let new_key = in_use(&first);
+
+            let cm = device(&a);
+            take(&cm, &new);
+            cm.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            assert_eq!(keep(&cm, &old, 100, &new.pseudonym), Keep::Added);
+            assert_eq!(opened(&cm, &sealed_before), 5);
+            let (by_old, by_new) = (only(&old_key), only(&new_key));
+
+            // Whatever this device seals opens with the key in use, and not with the kept one.
+            for places in [NIL, SELF] {
+                let sealed = seal_each(&cm, places);
+                assert_eq!((opened(&by_new, &sealed), opened(&by_old, &sealed)), (5, 0), "{places}");
+            }
+            for slot in [NIL, SELF] {
+                let s = || slot.to_string();
+                let direct = [
+                    ("a position", cm.encrypt_location(s(), a_position()).unwrap()),
+                    ("a time", cm.encrypt_timestamp(s(), 7).unwrap()),
+                    ("a text", cm.encrypt_data(s(), "text".into()).unwrap()),
+                    ("a position, no session", cm.encrypt_location_with_session_key(s(), a_position()).unwrap().encrypted),
+                    ("a time, no session", cm.encrypt_timestamp_with_session_key(s(), 7).unwrap().encrypted),
+                ];
+                for (what, sealed) in direct {
+                    let opens = |reader: &CryptoManager| {
+                        reader.decrypt_data(s(), sealed.clone()).is_ok() || reader.decrypt_location(s(), sealed.clone()).is_ok()
+                    };
+                    assert!(opens(&by_new) && !opens(&by_old), "{what} in {slot}");
+                }
+                for (what, envelope) in [
+                    ("a position", cm.envelope_encrypt_location(a_position(), vec![s()]).unwrap()),
+                    ("a place", cm.envelope_encrypt_place("home".into(), vec![s()]).unwrap()),
+                ] {
+                    let wrap = &envelope.key_wraps[0];
+                    let opens = |reader: &CryptoManager| {
+                        let (key, key_nonce) = (|| wrap.wrapped_key.clone(), || wrap.wrapped_key_nonce.clone());
+                        let (text, nonce) = (|| envelope.ciphertext.clone(), || envelope.ciphertext_nonce.clone());
+                        reader.unwrap_and_decrypt_place(s(), key(), key_nonce(), text(), nonce()).is_ok()
+                            || reader.unwrap_and_decrypt_location(s(), key(), key_nonce(), text(), nonce()).is_ok()
+                    };
+                    assert!(opens(&by_new) && !opens(&by_old), "{what}'s envelope in {slot}");
+                }
+                let session = cm.create_session_key(s(), 600).unwrap();
+                let imports = |reader: &CryptoManager| {
+                    let (id, key, nonce) = (session.session_key_id.clone(), session.encrypted_session_key.clone(), session.key_nonce.clone());
+                    reader.import_peer_session_key(s(), id, key, nonce, 1, session.expires_at).is_ok()
+                };
+                assert_eq!(session.key_version, 1, "{slot}");
+                assert!(imports(&by_new) && !imports(&by_old), "a session key in {slot}");
+                cm.invalidate_session_keys_for_circle(s());
+
+                // What says which key is in use names the new one.
+                assert_eq!(cm.get_active_version(s()).unwrap(), 1, "{slot}");
+                assert!(slots(&cm)[0].keys().filter(|v| **v < 1).all(|v| !cm.is_current_key_version(s(), *v)), "{slot}");
+                assert_eq!(cm.derive_user_pseudonym(s(), USER.into()).unwrap(), new.pseudonym, "{slot}");
+                let derived = |on: &CryptoManager| {
+                    let device = on.derive_device_pseudonym(s(), "phone".into()).unwrap();
+                    (device, on.compute_event_type_hash(s(), "enter".into()).unwrap())
+                };
+                assert_eq!(derived(&cm), derived(&by_new), "{slot}");
+
+                // What is published or wrapped for the account holds the new one.
+                let published = OwnCopy::published(&cm, slot);
+                assert_eq!(published.pseudonym, new.pseudonym, "{slot}");
+                let other = device(&a);
+                take(&other, &published);
+                assert_eq!(in_use(&other), new_key, "published from {slot}");
+                let bundle = cm.wrap_circle_key_for_member_full(s(), String::new(), USER.into(), USER.into(), String::new()).unwrap();
+                let wrapped = bundle.encrypted_circle_key;
+                let other = device(&a);
+                let own = (format!("{}{}", wrapped.nonce, wrapped.ciphertext), bundle.ephemeral_public_key, None);
+                store_own(&other, slot, 1, &own).unwrap();
+                assert_eq!(slot_in_use(&other, slot), new_key, "wrapped from {slot}");
+            }
+
+            // The kept key is signed at no version, its own or the one in use.
+            let versions: Vec<i32> = slot(&cm, NIL).into_keys().filter(|v| *v < 1).collect();
+            assert_eq!(versions.len(), 1);
+            for version in [versions[0], 1] {
+                let (wrap, sender) = (old.encrypted_key.clone(), old.sender_public_key.clone());
+                assert!(cm.sign_own_circle_key_wrap(NIL.into(), USER.into(), version, wrap, sender).is_err(), "v{version}");
+            }
+            // Nor sealed to a member, linked, rotated or shared.
+            let domain = DOMAIN_CIRCLE_MEMBER_WRAP.to_string();
+            let sealed = cm.seal_circle_key_for_member(NIL.into(), versions[0], USER.into(), USER.into(), domain, None, None, None, None);
+            assert!(sealed.is_err());
+            assert!(cm.create_key_chain_link(NIL.into()).is_err());
+            assert!(cm.wrap_avatar_key_for_circle(NIL.into(), hex::encode([0x2a; 32]), USER.into(), PICTURE.into()).is_err());
+            // From one slot to the other goes the key in use.
+            cm.circle_keys.write().unwrap().remove(&CircleKey::of(SELF));
+            cm.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            assert_eq!(slot(&cm, SELF), BTreeMap::from([(1, new_key.clone())]));
+            // The pins an app keeps across a sign-out say nothing of it.
+            assert!(!cm.export_member_pins(USER.into()).unwrap().contains(KEPT_KEY_MARK_PREFIX));
+
+            // The account's erasure names it: what was sealed under it goes too.
+            let erased = cm.collect_deletion_pseudonyms(USER.into()).unwrap();
+            for copy in [&old, &new] {
+                assert!(erased.iter().any(|p| p.circle_id == NIL && p.user_pseudonym == copy.pseudonym));
+            }
+        }
+
+        fn slot_in_use(cm: &CryptoManager, slot_id: &str) -> Vec<u8> {
+            slot(cm, slot_id).remove(&1).unwrap()
+        }
+
+        /// The phone still uses the key the account has replaced: no copy is
+        /// taken, neither an older one nor an older wrap of the recorded key, which
+        /// would be filed as replaced. Once the phone has adopted the recorded key,
+        /// each is what it is.
+        #[test]
+        fn a_copy_waits_until_the_recorded_key_is_in_use_here() {
+            let a = reset_account();
+            let phone = device(&a);
+            let oldest = replace(&phone);
+            let other = device(&a);
+            take(&other, &oldest);
+            let mine = replace(&other);
+            let recorded = replace(&other);
+            let recorded_again = OwnCopy::published(&other, NIL);
+            // The phone never held the oldest key.
+            phone.clear_all_keys();
+            let phone = device(&a);
+            take(&phone, &mine);
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+
+            for copy in [&oldest, &mine, &recorded] {
+                refuses(&phone, copy, &recorded.pseudonym, Keep::NotYet, "another key is in use here");
+            }
+            assert_eq!(adopt(&phone, &recorded_again), PersonalKeyVerdict::Adopt);
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            assert_eq!(keep(&phone, &recorded, 300, &recorded.pseudonym), Keep::AlreadyHeld, "an older wrap of the key in use");
+            assert_eq!(keep(&phone, &mine, 200, &recorded.pseudonym), Keep::AlreadyHeld, "the key this phone gave up");
+            assert_eq!(keep(&phone, &oldest, 100, &recorded.pseudonym), Keep::Added);
+            for slot in [NIL, SELF] {
+                assert!(!retired(&phone, slot, &recorded), "{slot}");
+                assert!(retired(&phone, slot, &mine) && retired(&phone, slot, &oldest), "{slot}");
+            }
+        }
+
+        /// The list can hold older wraps of the very key in use: a copy published
+        /// again replaces one of the same key. The key is held already, in both
+        /// slots, and stays in use only.
+        #[test]
+        fn an_older_wrap_of_the_key_in_use_is_held_already() {
+            let a = reset_account();
+            let phone = device(&a);
+            let first = replace(&phone);
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            let again = OwnCopy::published(&phone, NIL);
+            assert_ne!(first.encrypted_key, again.encrypted_key);
+            for copy in [first.clone(), first.wrap_alone(), first.seal_alone(), again] {
+                refuses(&phone, &copy, &first.pseudonym, Keep::AlreadyHeld, "a wrap of the key in use");
+            }
+        }
+
+        /// The list and the record are read, then the phone adopts a new key, then
+        /// the copies come in. The record names a key that is no longer in use here,
+        /// so nothing is filed until both are read again.
+        #[test]
+        fn a_list_read_before_an_adoption_is_read_again() {
+            let a = reset_account();
+            let other = device(&a);
+            let oldest = replace(&other);
+            let old = replace(&other);
+            let phone = device(&a);
+            take(&phone, &old);
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            // Published twice: the first wrap of the new key is on the list by now.
+            let new = replace(&other);
+            let new_again = OwnCopy::published(&other, NIL);
+            assert_eq!(adopt(&phone, &new_again), PersonalKeyVerdict::Adopt);
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+
+            for copy in [&new, &old, &oldest] {
+                refuses(&phone, copy, &old.pseudonym, Keep::NotYet, "the record read before the adoption");
+            }
+            assert_eq!(keep(&phone, &new, 300, &new.pseudonym), Keep::AlreadyHeld);
+            assert_eq!(keep(&phone, &oldest, 100, &new.pseudonym), Keep::Added);
+            assert!([NIL, SELF].iter().all(|slot| !retired(&phone, slot, &new)));
+        }
+
+        /// Runs `meanwhile` between the next call's checks and its write, where
+        /// a call on another thread can fall.
+        fn before_the_write(meanwhile: impl FnOnce() + 'static) {
+            BEFORE_KEEPING.with(|hook| *hook.borrow_mut() = Some(Box::new(meanwhile)));
+        }
+
+        /// A new key is adopted between a call's checks and its write. What
+        /// decides is what is in use when the key is filed: the new key, adopted in
+        /// one slot and not in the other yet, isn't filed as a replaced one there.
+        #[test]
+        fn a_key_adopted_while_a_copy_is_being_opened_is_not_filed_as_replaced() {
+            let a = reset_account();
+            let other = device(&a);
+            let old = replace(&other);
+            let phone = device(&a);
+            take(&phone, &old);
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            let new = replace(&other);
+
+            let (adopting, copy) = (phone.clone(), new.clone());
+            before_the_write(move || assert_eq!(adopt(&adopting, &copy), PersonalKeyVerdict::Adopt));
+            assert_eq!(keep(&phone, &new, 200, &old.pseudonym), Keep::NotYet);
+            for slot in [NIL, SELF] {
+                assert!(!retired(&phone, slot, &new), "{slot}");
+            }
+            assert_eq!(marks(&phone), 0);
+            assert_eq!(slot_in_use(&phone, NIL), in_use(&other));
+        }
+
+        /// The record was read before the list, and the account went back to a key
+        /// in between: that key is kept as a replaced one, since nothing here can
+        /// tell. It never stands in the way: the phone adopts it from a wrap or a
+        /// seal, and from then on it is in use, and held as replaced in no slot.
+        #[test]
+        fn a_kept_key_the_account_goes_back_to_is_adopted() {
+            let a = reset_account();
+            for form in [OwnCopy::wrap_alone, OwnCopy::seal_alone] {
+                let store = MemStore::default();
+                let other = device(&a);
+                let old = replace(&other);
+                let phone = device(&a);
+                phone.register_secure_storage(Box::new(store.clone()));
+                take(&phone, &old);
+                phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+                let new = form(&replace(&other));
+                assert_eq!(keep(&phone, &new, 200, &old.pseudonym), Keep::Added);
+                assert!(retired(&phone, NIL, &new) && retired(&phone, SELF, &new));
+
+                // Kept across a restart, it still doesn't.
+                let phone = restart(&store);
+                assert_eq!(adopt(&phone, &new), PersonalKeyVerdict::Adopt);
+                let new_key = in_use(&other);
+                assert_eq!(slot_in_use(&phone, NIL), new_key);
+                assert_eq!(marks(&phone), 0);
+                assert!(!retired(&phone, NIL, &new) && !retired(&phone, SELF, &new), "in neither slot, before the other one takes it");
+                phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+                let restarted = restart(&store);
+                for cm in [&phone, &restarted] {
+                    for slot in [NIL, SELF] {
+                        assert_eq!(slot_in_use(cm, slot), new_key, "{slot}");
+                        assert!(!retired(cm, slot, &new) && retired(cm, slot, &old), "{slot}");
+                    }
+                    assert_eq!(adopt(cm, &new), PersonalKeyVerdict::OwnCopyMatches);
+                }
+            }
+        }
+
+        /// The keys and the marks are two entries in the phone's store. An app that
+        /// stops between writing them, in the middle of an adoption, comes back
+        /// with the adopted key in use and still marked as kept. Loading settles
+        /// that, so once this phone gives the key up it is never adopted again.
+        #[test]
+        fn a_mark_left_by_an_adoption_cut_short_goes_at_the_next_start() {
+            let a = reset_account();
+            for form in [OwnCopy::wrap_alone, OwnCopy::seal_alone] {
+                let store = MemStore::default();
+                let other = device(&a);
+                let old = replace(&other);
+                let phone = device(&a);
+                phone.register_secure_storage(Box::new(store.clone()));
+                take(&phone, &old);
+                let new = form(&replace(&other));
+                assert_eq!(keep(&phone, &new, 200, &old.pseudonym), Keep::Added);
+                let marks_before = store.0.lock().unwrap().as_ref().unwrap().pinned_keys_json.clone();
+                assert_eq!(adopt(&phone, &new), PersonalKeyVerdict::Adopt);
+                // The keys were written, the marks weren't.
+                store.0.lock().unwrap().as_mut().unwrap().pinned_keys_json = marks_before;
+
+                let phone = restart(&store);
+                assert_eq!(in_use(&phone), in_use(&other));
+                assert_eq!(marks(&phone), 0, "in use, so no longer one kept to read with");
+                replace(&phone);
+                assert!(retired(&phone, NIL, &new), "given up here now");
+                assert_eq!(adopt(&phone, &new), PersonalKeyVerdict::RetiredKey);
+            }
+        }
+
+        /// A key made and published here, and replaced by another device before it
+        /// is in use here, can be on the list already. Once it is in use it is held
+        /// as replaced in neither slot.
+        #[test]
+        fn a_key_published_here_and_listed_before_it_is_in_use_ends_in_use_only() {
+            let a = reset_account();
+            let phone = device(&a);
+            let old = replace(&phone);
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            let creation = phone.prepare_circle_creation().unwrap();
+            let new = OwnCopy::published(&phone, &creation.temp_circle_id);
+            assert_eq!(keep(&phone, &new, 200, &old.pseudonym), Keep::Added);
+            phone.finalize_circle_creation(creation.temp_circle_id, NIL.into()).unwrap();
+            assert_eq!(phone.derive_user_pseudonym(NIL.into(), USER.into()).unwrap(), new.pseudonym);
+            assert_eq!(marks(&phone), 0);
+            assert!(!retired(&phone, NIL, &new) && !retired(&phone, SELF, &new));
+        }
+
+        /// A key this device gave up itself is never adopted again, though the
+        /// server lists it too: offering it changes nothing about that.
+        #[test]
+        fn a_key_this_device_gave_up_is_still_never_adopted() {
+            let a = reset_account();
+            for form in [OwnCopy::wrap_alone, OwnCopy::seal_alone] {
+                let phone = device(&a);
+                let old = form(&replace(&phone));
+                let new = replace(&phone);
+                assert_eq!(keep(&phone, &old, 100, &new.pseudonym), Keep::AlreadyHeld);
+                assert_eq!(adopt(&phone, &old), PersonalKeyVerdict::RetiredKey);
+                // Nor once the other slot has it from the list: there it is the same key.
+                phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+                assert_eq!(keep(&phone, &old, 100, &new.pseudonym), Keep::Added, "for the slot that lacks it");
+                assert!(retired(&phone, NIL, &old) && retired(&phone, SELF, &old));
+                assert_eq!(marks(&phone), 0);
+                assert_eq!(adopt(&phone, &old), PersonalKeyVerdict::RetiredKey);
+            }
+        }
+
+        /// One slot has the recorded key and the other one doesn't yet: nothing is
+        /// filed in either until both have it, then in both.
+        #[test]
+        fn both_slots_have_the_recorded_key_before_a_copy_is_filed_in_either() {
+            let a = reset_account();
+            let other = device(&a);
+            let oldest = replace(&other);
+            let old = replace(&other);
+            let new = replace(&other);
+            let phone = device(&a);
+            take(&phone, &old);
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            assert_eq!(adopt(&phone, &new), PersonalKeyVerdict::Adopt);
+            for copy in [&oldest, &old, &new] {
+                refuses(&phone, copy, &new.pseudonym, Keep::NotYet, "track-android's slot is still on the old key");
+            }
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            assert_eq!(keep(&phone, &oldest, 100, &new.pseudonym), Keep::Added);
+            assert!(retired(&phone, NIL, &oldest) && retired(&phone, SELF, &oldest));
+        }
+
+        /// What this device can't tell yet, it doesn't guess: no key held, none in
+        /// use, no record, no signing key, a key store that can't be read.
+        #[test]
+        fn a_device_that_cannot_tell_yet_asks_again_later() {
+            let a = reset_account();
+            let other = device(&a);
+            let old = replace(&other);
+            let new = replace(&other);
+
+            let empty = device(&a);
+            refuses(&empty, &old, &new.pseudonym, Keep::NotYet, "no personal key here");
+            // After a password reset: the old key, held to read with, and none in use.
+            let after_reset = device(&a);
+            restore(&after_reset, &a, true);
+            let before_reset = labelled_wrap(USER, NIL, 1, &[8; 32], &PublicKey::from(&a.old_sharing), Some(&a.old_signing));
+            store_own(&after_reset, NIL, 1, &before_reset).unwrap();
+            assert!(after_reset.has_circle_key(NIL.into()) && !after_reset.has_circle_key_in_use(NIL.into()));
+            refuses(&after_reset, &old, &user_pseudonym_for_key(&[8; 32], USER).unwrap(), Keep::NotYet, "no personal key in use here");
+
+            let phone = device(&a);
+            take(&phone, &new);
+            for recorded in ["", "  ", &old.pseudonym, &"0".repeat(32)] {
+                refuses(&phone, &old, recorded, Keep::NotYet, "a record that isn't of the key in use");
+            }
+            *phone.signing_keypair.write().unwrap() = None;
+            refuses(&phone, &old, &new.pseudonym, Keep::NotYet, "no signing key here");
+            let phone = device(&a);
+            take(&phone, &new);
+            phone.load_state.store(LOAD_FAILED, Ordering::Release);
+            refuses(&phone, &old, &new.pseudonym, Keep::NotYet, "a key store that can't be read");
+            phone.load_state.store(LOAD_KNOWN, Ordering::Release);
+            assert_eq!(keep(&phone, &old, 100, &format!(" {} ", new.pseudonym.to_uppercase())), Keep::Added, "the record in any case");
+        }
+
+        /// The list's copies on one thread and an adoption on another, in whatever
+        /// order they meet: the adopted key is in use in both slots and replaced in
+        /// neither, and no key is lost.
+        #[test]
+        fn a_list_and_an_adoption_in_any_order_leave_the_recorded_key_in_use() {
+            let a = reset_account();
+            let other = device(&a);
+            let oldest = replace(&other);
+            let old = replace(&other);
+            let new = replace(&other);
+            let new_key = in_use(&other);
+            for round in 0..40 {
+                let phone = device(&a);
+                take(&phone, &old);
+                phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+                let start = std::sync::Barrier::new(2);
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        start.wait();
+                        for recorded in [&old.pseudonym, &new.pseudonym] {
+                            for copy in [&new, &old, &oldest] {
+                                assert!(!matches!(keep(&phone, copy, 100, recorded), Keep::Refused | Keep::CannotOpen));
+                            }
+                        }
+                    });
+                    threads.spawn(|| {
+                        start.wait();
+                        assert_eq!(adopt(&phone, &new), PersonalKeyVerdict::Adopt);
+                        phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+                    });
+                });
+                assert!(matches!(keep(&phone, &oldest, 100, &new.pseudonym), Keep::Added | Keep::AlreadyHeld));
+                for slot in [NIL, SELF] {
+                    assert_eq!(slot_in_use(&phone, slot), new_key, "round {round}, {slot}");
+                    assert!(!retired(&phone, slot, &new), "round {round}, {slot}");
+                    assert!(retired(&phone, slot, &old) && retired(&phone, slot, &oldest), "round {round}, {slot}");
+                }
+                assert_eq!(adopt(&phone, &new), PersonalKeyVerdict::OwnCopyMatches, "round {round}");
+            }
+        }
+
+        /// A key held already, in use, given up here or kept before, adds nothing
+        /// and writes nothing.
+        #[test]
+        fn a_key_held_already_adds_and_writes_nothing() {
+            let a = reset_account();
+            let other = device(&a);
+            let listed = replace(&other);
+            let store = MemStore::default();
+            let phone = device(&a);
+            phone.register_secure_storage(Box::new(store.clone()));
+            let given_up = replace(&phone);
+            let now = replace(&phone);
+            assert_eq!(keep(&phone, &listed, 100, &now.pseudonym), Keep::Added);
+            assert!(store.0.lock().unwrap().is_some());
+
+            let held = slots(&phone);
+            *store.0.lock().unwrap() = None;
+            for (copy, what) in [(&now, "in use"), (&given_up, "given up here"), (&listed, "kept before")] {
+                assert_eq!(keep(&phone, copy, 100, &now.pseudonym), Keep::AlreadyHeld, "{what}");
+            }
+            assert_eq!(slots(&phone), held);
+            assert!(store.0.lock().unwrap().is_none(), "nothing written");
+        }
+
+        /// A device keeps so many and no more. Past that the one replaced longest
+        /// ago goes, from both slots, and one replaced longer ago still isn't taken.
+        /// The age is the server's word for a key's newest copy, and lasts across a
+        /// restart. The keys this device gave up itself aren't counted and never go.
+        #[test]
+        fn past_the_most_kept_the_key_replaced_longest_ago_goes() {
+            let a = reset_account();
+            let store = MemStore::default();
+            let phone = device(&a);
+            phone.register_secure_storage(Box::new(store.clone()));
+            let given_up = [replace(&phone), replace(&phone), replace(&phone)];
+            let now = replace(&phone).pseudonym;
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            for copy in &given_up {
+                assert_eq!(keep(&phone, copy, 1, &now), Keep::Added, "for the slot made since");
+            }
+
+            // Replaced at 1000, 1001, ...
+            let copy = |n: usize| {
+                let mut key = [0x77; 32];
+                key[..8].copy_from_slice(&n.to_le_bytes());
+                OwnCopy::wrap(&key, &a.new_sharing, Some(&a.new_signing))
+            };
+            let copies: Vec<OwnCopy> = (0..MAX_KEPT_PERSONAL_KEYS + 3).map(copy).collect();
+            let full = &copies[..MAX_KEPT_PERSONAL_KEYS];
+            phone.begin_bulk_key_import();
+            for (n, copy) in full.iter().enumerate() {
+                assert_eq!(keep(&phone, copy, 1000 + n as i64, &now), Keep::Added, "{n}");
+            }
+            phone.end_bulk_key_import().unwrap();
+            let holds = |cm: &CryptoManager, copy: &OwnCopy| {
+                let both = [NIL, SELF].map(|slot| retired(cm, slot, copy));
+                assert_eq!(both[0], both[1], "the same in both slots");
+                both[0]
+            };
+            assert!(full.iter().chain(&given_up).all(|copy| holds(&phone, copy)));
+            assert_eq!(marks(&phone), MAX_KEPT_PERSONAL_KEYS);
+
+            // Older than all of them, or as old as the oldest: not taken.
+            let held = slots(&phone);
+            for at in [999, 1000] {
+                assert_eq!(keep(&phone, &copies[MAX_KEPT_PERSONAL_KEYS], at, &now), Keep::Refused, "{at}");
+            }
+            assert_eq!(slots(&phone), held);
+            // A newer one: the oldest goes.
+            assert_eq!(keep(&phone, &copies[MAX_KEPT_PERSONAL_KEYS], 5000, &now), Keep::Added);
+            assert!(!holds(&phone, &copies[0]) && holds(&phone, &copies[1]));
+
+            // The next one in age is on the list again, replaced a second time since.
+            assert_eq!(keep(&phone, &copies[1], 5001, &now), Keep::AlreadyHeld);
+            // After a restart the ages are the same: the one after it goes.
+            let phone = restart(&store);
+            assert_eq!(keep(&phone, &copies[MAX_KEPT_PERSONAL_KEYS + 1], 5002, &now), Keep::Added);
+            assert!(holds(&phone, &copies[1]) && !holds(&phone, &copies[2]) && holds(&phone, &copies[3]));
+            assert!(given_up.iter().all(|copy| holds(&phone, copy)), "what this device gave up stays");
+            assert_eq!(marks(&phone), MAX_KEPT_PERSONAL_KEYS);
+            assert_eq!(user_pseudonym_for_key(&in_use(&phone), USER).unwrap(), now);
+        }
+
+        /// The kept keys are stored where the others are: a process started in the
+        /// background, which only loads the store, has them. An SDK from before them
+        /// reads the same store: the keys are retired versions of the personal slots,
+        /// and the marks are pins entries under a reserved name, which it keeps.
+        #[test]
+        fn kept_keys_are_stored_with_the_others() {
+            let a = reset_account();
+            let other = device(&a);
+            let old = replace(&other);
+            let sealed = seal_each(&other, NIL);
+            let new = replace(&other);
+            let store = MemStore::default();
+            let phone = device(&a);
+            phone.register_secure_storage(Box::new(store.clone()));
+            take(&phone, &new);
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            assert_eq!(keep(&phone, &old, 1234, &new.pseudonym), Keep::Added);
+            assert_eq!(opened(&restart(&store), &sealed), 5);
+
+            let stored = store.0.lock().unwrap().clone().unwrap();
+            let keys: HashMap<String, HashMap<String, String>> = serde_json::from_str(&stored.circle_keys_json).unwrap();
+            let pins: HashMap<String, PinRecord> = serde_json::from_str(stored.pinned_keys_json.as_deref().unwrap()).unwrap();
+            let old_key = slot(&phone, NIL)[&0].clone();
+            let expected = HashMap::from([("1".to_string(), b64(&in_use(&phone))), ("0".to_string(), b64(&old_key))]);
+            for slot in [NIL, SELF] {
+                assert_eq!(keys[slot], expected, "{slot}");
+            }
+            let mark = &pins[&format!("{KEPT_KEY_MARK_PREFIX}{}", personal_key_fingerprint(&old_key))];
+            assert_eq!(mark.first_pinned_at, 1234);
+            // No name an SDK gives something else: not a pin's, whose ids are UUIDs.
+            assert!(member_pin_key(KEPT_KEY_MARK_PREFIX.trim_end_matches(':'), USER).is_err());
+
+            // Without its mark, as a store that lost it: still there to read with.
+            let unmarked: HashMap<&String, &PinRecord> = pins.iter().filter(|(name, _)| !name.starts_with(KEPT_KEY_MARK_PREFIX)).collect();
+            store.0.lock().unwrap().as_mut().unwrap().pinned_keys_json = Some(serde_json::to_string(&unmarked).unwrap());
+            let reloaded = restart(&store);
+            assert_eq!((opened(&reloaded, &sealed), marks(&reloaded)), (5, 0));
+        }
+
+        /// A stored copy of a retired personal key that didn't read here stays as it
+        /// is stored: a kept key goes below its version, not over it.
+        #[test]
+        fn a_kept_key_never_takes_the_place_of_a_stored_copy_that_did_not_read() {
+            let a = reset_account();
+            let store = MemStore::default();
+            let phone = device(&a);
+            phone.register_secure_storage(Box::new(store.clone()));
+            let old = replace(&device(&a));
+            let now = replace(&phone).pseudonym;
+            {
+                let mut stored = store.0.lock().unwrap();
+                let stored = stored.as_mut().unwrap();
+                let mut keys: HashMap<String, HashMap<String, String>> = serde_json::from_str(&stored.circle_keys_json).unwrap();
+                keys.get_mut(NIL).unwrap().insert("0".into(), b64(&[7; 31]));
+                stored.circle_keys_json = serde_json::to_string(&keys).unwrap();
+            }
+            let phone = restart(&store);
+            assert_eq!(keep(&phone, &old, 100, &now), Keep::Added);
+            let keys = store.0.lock().unwrap().as_ref().unwrap().circle_keys_json.clone();
+            let keys: HashMap<String, HashMap<String, String>> = serde_json::from_str(&keys).unwrap();
+            assert_eq!(keys[NIL]["0"], b64(&[7; 31]), "written back as stored");
+            assert!(retired(&restart(&store), NIL, &old));
+        }
+
+        /// A sign-out takes the kept keys with the rest, and the next account on the
+        /// phone gets nothing of them: not from memory, the store or the pins an app
+        /// keeps, and not from a call that was under way.
+        #[test]
+        fn the_next_account_on_the_phone_gets_nothing_of_a_kept_key() {
+            let a = reset_account();
+            let other = device(&a);
+            let old = replace(&other);
+            let new = replace(&other);
+            let store = MemStore::default();
+            let phone = device(&a);
+            phone.register_secure_storage(Box::new(store.clone()));
+            take(&phone, &new);
+            assert_eq!(keep(&phone, &old, 100, &new.pseudonym), Keep::Added);
+
+            let next = reset_account();
+            let switch = move |cm: &CryptoManager| {
+                cm.clear_all_keys();
+                assert!(slots(cm).iter().all(|slot| slot.is_empty()) && marks(cm) == 0);
+                cm.import_private_key(b64(&next.new_sharing.to_bytes())).unwrap();
+                cm.import_signing_private_key(b64(&next.new_signing.to_bytes())).unwrap();
+                replace(cm);
+            };
+            switch(&phone);
+            let theirs = slots(&phone);
+            assert_eq!(theirs[0].len(), 1);
+            assert_eq!(keep(&phone, &old, 100, &new.pseudonym), Keep::NotYet, "the first account's copy, on the next one's phone");
+            assert_eq!((slots(&phone), marks(&phone)), (theirs.clone(), 0));
+            let stored = store.0.lock().unwrap().clone().unwrap();
+            assert!(!stored.pinned_keys_json.unwrap().contains(KEPT_KEY_MARK_PREFIX));
+            assert_eq!(slots(&restart(&store)), theirs);
+
+            // The switch falls between a call's checks and its write.
+            let phone = device(&a);
+            take(&phone, &new);
+            let switching = phone.clone();
+            before_the_write(move || switch(&switching));
+            assert_eq!(keep(&phone, &old, 100, &new.pseudonym), Keep::NotYet);
+            assert_eq!((slots(&phone)[0].len(), slots(&phone)[1].len(), marks(&phone)), (1, 0, 0));
+        }
+
+        /// track-android reads places through its own slot and the rest through the
+        /// nil UUID: one call files the key in both. A slot that holds no key gets
+        /// none, and one made later gets it at the next call.
+        #[test]
+        fn one_call_files_the_key_in_each_slot_that_holds_one() {
+            let a = reset_account();
+            let other = device(&a);
+            let old = replace(&other);
+            other.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            let sealed = seal_each(&other, SELF);
+            let new = replace(&other);
+
+            let android = device(&a);
+            take(&android, &new);
+            android.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            assert_eq!(opened(&android, &sealed), 0);
+            assert_eq!(keep(&android, &old, 100, &new.pseudonym), Keep::Added);
+            assert_eq!(opened(&android, &sealed), 5, "a place through one slot, the rest through the other");
+            assert_eq!(marks(&android), 1, "one key, however many slots hold it");
+
+            let phone = device(&a);
+            take(&phone, &new);
+            assert_eq!(keep(&phone, &old, 100, &new.pseudonym), Keep::Added);
+            assert!(slot(&phone, SELF).is_empty(), "no slot is made for it");
+            assert_eq!(opened(&phone, &sealed), 4, "all but the place under the other slot");
+            phone.copy_personal_key(NIL.into(), SELF.into()).unwrap();
+            assert_eq!(keep(&phone, &old, 100, &new.pseudonym), Keep::Added, "for the slot made since");
+            assert_eq!((opened(&phone, &sealed), marks(&phone)), (5, 1));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -19821,7 +21312,8 @@ mod canonical_ids {
             ("check_personal_key_adoption_from_seal", "this account's own copy, as a seal alone"),
             ("adopt_personal_key_from_seal", "this account's own signed copy, as a seal alone"),
             ("check_published_personal_copy_from_seal", "reads this account's own copy, as a seal alone"),
-            ("personal_copy_seal_alone_plan", "this account's own copy, sealed only to this account's own key (rule 5)"),
+            ("personal_copy_seal_alone_plan", "this account's own copy, sealed only to this account's own key"),
+            ("keep_retired_personal_copy", "this account's own signed copy of a key it replaced, to read with only"),
             ("personal_copy_superseded_by_reset_from_seal", "this account's own copy, as a seal alone"),
             ("personal_key_taken_on_trust", "a fact about this device's own key"),
             ("personal_copy_superseded_by_reset", "reads this account's own copy"),

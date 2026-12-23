@@ -24,6 +24,7 @@ mod config;
 mod crypto;
 mod geocode_tokens;
 mod compact;
+mod error_text;
 mod farther;
 mod geocoding;
 mod import_providers;

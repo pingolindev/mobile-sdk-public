@@ -21,18 +21,18 @@
 //! conditions and notify circle members. This is implemented client-side to
 //! maintain E2EE: battery levels stay on the device until an alert is due.
 //!
-//! ## How It Works
+//! How it works:
 //!
 //! 1. Platform code provides battery level updates via `update_battery_level()`
 //! 2. Reaching the threshold triggers an alert; the test is `<=`, so the
-//!    default 10% fires AT 10%, not below it
+//!    default 10% fires at 10%, not below it
 //! 3. Alert is sent to server which notifies circle members
 //! 4. Cooldown prevents repeated alerts (default 6 hours), except for a
 //!    Low -> Critical escalation
 //!
-//! ## Platform Integration
+//! The levels come from the platform. On Android, register a receiver for the
+//! battery broadcast and pass each level on:
 //!
-//! ### Android
 //! ```kotlin
 //! // Register battery receiver
 //! val batteryReceiver = object : BroadcastReceiver() {

@@ -22,7 +22,7 @@
 //!
 //! The web client consumes the JSON directly, so it needs no wasm build of
 //! this crate. `scripts/regen-provider-specs.sh` runs this binary and writes
-//! the output into the client trees.
+//! the output into the web editor's tree.
 
 fn main() {
     let specs = pingolin_mobile::provider_specs();

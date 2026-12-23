@@ -15,18 +15,18 @@
 // You should have received a copy of the GNU General Public License
 // along with Pingolin Mobile SDK. If not, see <https://www.gnu.org/licenses/>.
 
-//! Packed binary encoding for the location plaintext: the bytes handed to the
-//! AEAD on every location write, and the bytes it returns on every read.
+//! Packed binary encoding for the location plaintext: the bytes
+//! handed to the AEAD on every location write, and the bytes it
+//! returns on every read.
 //!
-//! # Why
+//! The legacy plaintext is `serde_json::to_string(&location)`, a
+//! ~170-230 byte JSON document for nine small numeric fields,
+//! where the field names are ~40% of the bytes and every f64 is
+//! spelled out in decimal. The packed form is 18-35 bytes. This
+//! module touches only the plaintext bytes, never a key, a nonce,
+//! or an AAD.
 //!
-//! The legacy plaintext is `serde_json::to_string(&location)`, a ~170-230
-//! byte JSON document for nine small numeric fields, where the field names are
-//! ~40% of the bytes and every f64 is spelled out in decimal. The packed form is
-//! 18-35 bytes. This module touches only the plaintext bytes, never a key, a
-//! nonce, or an AAD.
-//!
-//! # Wire layout (format version 1, magic `0xB1`)
+//! The wire layout (format version 1, magic `0xB1`):
 //!
 //! ```text
 //!   off  size  field
@@ -36,19 +36,20 @@
 //!    2    4    latitude   i32 LE, degrees x 1e7
 //!    6    4    longitude  i32 LE, degrees x 1e7
 //!   10    8    timestamp  i64 LE, Unix milliseconds
-//!   18   ...   present optional fields, in THIS order, nothing for absent ones:
+//!   18   ...   present optional fields, in this order, nothing for absent ones:
 //!               altitude  f32 LE (4)   if FLAG_ALTITUDE
 //!               speed     f32 LE (4)   if FLAG_SPEED
 //!               heading   f32 LE (4)   if FLAG_HEADING
 //!               accuracy  f32 LE (4)   if FLAG_ACCURACY
 //!               battery   u8     (1)   if FLAG_BATTERY
-//!               is_charging carries NO payload: its value is FLAG_IS_CHARGING_VALUE
-//!               zone_locked carries NO payload: it is FLAG_ZONE_LOCKED itself
+//!               is_charging carries no payload: its value is FLAG_IS_CHARGING_VALUE
+//!               zone_locked carries no payload: it is FLAG_ZONE_LOCKED itself
 //! ```
 //!
-//! Minimum 18 bytes (no optionals), maximum 35 bytes (all present).
+//! Minimum 18 bytes (no optionals), maximum 35 bytes (all
+//! present).
 //!
-//! # Why these representations
+//! The representations, and why:
 //!
 //! * **latitude/longitude as i32 at 1e-7 degrees.** One unit is ~1.1 cm at the
 //!   equator, four orders of magnitude finer than the best consumer GPS fix, and
@@ -68,25 +69,24 @@
 //! * **A presence bitmap, not sentinels.** `is_charging` needs three states
 //!   (absent / false / true) and gets two bits, costing no payload byte at all.
 //!
-//! # Cross-language parity
+//! The web client has a TypeScript twin of this codec. Both assert
+//! the same locked vectors: `VECTOR_A_HEX` / `VECTOR_B_HEX` below
+//! and the matching constants on the web side. If either side
+//! drifts, a location written on one client becomes unreadable on
+//! the other, so those tests are the guard.
 //!
-//! The web client has a TypeScript twin of this codec. Both assert the same
-//! locked vectors: `VECTOR_A_HEX` / `VECTOR_B_HEX` below and the matching
-//! constants on the web side. If either side drifts, a location written on one
-//! client becomes unreadable on the other, so those tests are the guard.
-//!
-//! One subtlety worth stating out loud: Rust's `f64::round` rounds half away from
-//! zero while JavaScript's `Math.round` rounds half toward +infinity, so they
-//! disagree at exact .5 boundaries on negative numbers. The TypeScript side
-//! therefore implements half-away-from-zero explicitly rather than calling
+//! Rust's `f64::round` rounds half away from zero while
+//! JavaScript's `Math.round` rounds half toward +infinity, so
+//! they disagree at exact .5 boundaries on negative numbers.
+//! The TypeScript side therefore implements
+//! half-away-from-zero explicitly rather than calling
 //! `Math.round` directly.
 //!
-//! # Reading older rows
-//!
-//! `decode_location` accepts both forms. A payload starting with `0xB1` is
-//! packed; anything else is parsed as the legacy UTF-8 JSON document. `0xB1` is a
-//! UTF-8 continuation byte, so it can never begin a well-formed UTF-8 string:
-//! the two forms cannot be confused in either direction.
+//! `decode_location` accepts both forms. A payload starting with
+//! `0xB1` is packed; anything else is parsed as the legacy UTF-8
+//! JSON document. `0xB1` is a UTF-8 continuation byte, so it can
+//! never begin a well-formed UTF-8 string: the two forms cannot be
+//! confused in either direction.
 
 use crate::types::{Location, MobileError};
 

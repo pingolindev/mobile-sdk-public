@@ -15,40 +15,39 @@
 // You should have received a copy of the GNU General Public License
 // along with Pingolin Mobile SDK. If not, see <https://www.gnu.org/licenses/>.
 
-//! Classifying server-side location rejections, and the bounded queue that
-//! re-sends the ones worth re-sending.
+//! Classifying server-side location rejections, and the bounded
+//! queue that re-sends the ones worth re-sending.
 //!
-//! # The failure this stops
+//! `LocationIngest::SendLocation` answers a *refused* update
+//! with a healthy gRPC response carrying `LocationAck {
+//! success: false, error }`. Nothing about the transport
+//! failed, so a loop that only logs the `error`, hands it to
+//! `StreamErrorCallback::on_location_rejected` and moves on
+//! loses the fix. The apps act on that callback only when the
+//! string names a device ownership problem, so every other
+//! refusal (rate limiting, storage backpressure, a storage
+//! insert error, the server's ordering check failing closed
+//! while its store is briefly unavailable) would throw the fix
+//! away for good, while the device kept saying "Location
+//! sharing active" and peers watched a marker that had stopped
+//! moving.
 //!
-//! `LocationIngest::SendLocation` answers a *refused* update with a healthy
-//! gRPC response carrying `LocationAck { success: false, error }`. Nothing
-//! about the transport failed, so a loop that only logs the `error`, hands
-//! it to `StreamErrorCallback::on_location_rejected` and moves on loses the
-//! fix. The apps act on that callback only when the string names a device
-//! ownership problem, so every other refusal (rate limiting, storage
-//! backpressure, a storage insert error, the server's ordering check
-//! failing closed while its store is briefly unavailable) would throw the
-//! fix away for good, while the device kept saying "Location sharing
-//! active" and peers watched a marker that had stopped moving.
+//! Retrying a refusal the server will never accept is worse than
+//! dropping it: it is a busy-loop against a settled decision, on
+//! a battery. So the mapping below is an allow-list of the
+//! strings the ingest service emits for reasons that have nothing
+//! to do with the contents of the update, and *everything else*
+//! (including any rejection a future server version invents) is
+//! permanent: an unrecognised rejection is dropped and reported,
+//! which is the safe direction to be wrong in.
 //!
-//! # Why the classifier defaults to "permanent"
-//!
-//! Retrying a refusal the server will never accept is worse than dropping it:
-//! it is a busy-loop against a settled decision, on a battery. So the mapping
-//! below is an allow-list of the strings the ingest service emits for reasons
-//! that have nothing to do with the contents of the update, and *everything
-//! else* (including any rejection a future server version invents) is
-//! permanent: an unrecognised rejection is dropped and reported, which is the
-//! safe direction to be wrong in.
-//!
-//! # Why a retry has a short shelf life
-//!
-//! The server reads the latest location newest-**inserted** first,
-//! not newest-timestamp first. A fix that finally lands ten minutes
-//! late therefore becomes the peer's *current* position, moving
-//! their marker backwards to a place they have already left. For a
-//! product whose first question is "where are they right now", a
-//! late fix is a wrong answer. Two rules keep that from happening:
+//! The server reads the latest location newest-**inserted**
+//! first, not newest-timestamp first. A fix that finally lands
+//! ten minutes late therefore becomes the peer's *current*
+//! position, moving their marker backwards to a place they have
+//! already left. For a product whose first question is "where are
+//! they right now", a late fix is a wrong answer. Two rules keep
+//! that from happening:
 //!
 //! * a queued fix is abandoned once a newer fix from the same
 //!   (circle, device) has been accepted: its only remaining value was history
@@ -58,29 +57,30 @@
 //!   whose timestamp is more than 5 minutes in the past, calling it
 //!   "expired".
 //!
-//! A late history point (`LocationUpdate.history_only`: a point the device
-//! kept while it could not open a circle, sent once it can) is exempt from
-//! both. It is stored in history only and is never anyone's latest location,
-//! so it cannot move a marker: it is never superseded, never raises the live
-//! high-water mark, and keeps its place until [`MAX_HISTORY_AGE_MS`], the
-//! window the server accepts such points in.
+//! A late history point (`LocationUpdate.history_only`: a point
+//! the device kept while it could not open a circle, sent once it
+//! can) is exempt from both. It is stored in history only and is
+//! never anyone's latest location, so it cannot move a marker: it
+//! is never superseded, never raises the live high-water mark,
+//! and keeps its place until [`MAX_HISTORY_AGE_MS`], the window
+//! the server accepts such points in.
 //!
-//! Note what these two rules do not cost. While every update is refused for a
-//! few minutes, nothing is accepted, so nothing supersedes anything, and the
-//! queue flushes in insertion order once the server recovers: chronological
-//! order is preserved and the last row inserted is the newest fix.
+//! Note what these two rules do not cost. While every update is
+//! refused for a few minutes, nothing is accepted, so nothing
+//! supersedes anything, and the queue flushes in insertion order
+//! once the server recovers: chronological order is preserved and
+//! the last row inserted is the newest fix.
 //!
-//! # Across a process restart
+//! The queue lives in the upload task and dies with it:
+//! `stop_streaming`, a settled RPC failure that ends the loop (an
+//! expired token, say), app death. A transport failure does not
+//! end it: the fix goes back on this queue behind
+//! [`TransportBackoff`] and tonic re-dials on the next send.
 //!
-//! The queue lives in the upload task and dies with it: `stop_streaming`, a
-//! settled RPC failure that ends the loop (an expired token, say), app death.
-//! A transport failure does not end it: the fix goes back on this queue
-//! behind [`TransportBackoff`] and tonic re-dials on the next send.
-//!
-//! It is deliberately not persisted. Anything that survives a restart would
-//! come back older than [`MAX_RETRY_AGE_MS`] by the time the SDK had a stream
-//! again, so a durable queue would only ever hand back fixes the rules above
-//! then discard.
+//! It is deliberately not persisted. Anything that survives a
+//! restart would come back older than [`MAX_RETRY_AGE_MS`] by the
+//! time the SDK had a stream again, so a durable queue would only
+//! ever hand back fixes the rules above then discard.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};

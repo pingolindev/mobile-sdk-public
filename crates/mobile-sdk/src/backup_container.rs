@@ -186,7 +186,7 @@ fn aad_bytes(c: &EncryptedContainer) -> Result<Vec<u8>, BackupContainerError> {
         nonce: &c.nonce,
     };
     serde_json::to_vec(&h)
-        .map_err(|e| BackupContainerError::Malformed(format!("could not build header: {e}")))
+        .map_err(|e| BackupContainerError::Malformed(format!("could not build header: {}", crate::error_text::json(&e))))
 }
 
 /// Seal a backup document under a passphrase.
@@ -242,7 +242,7 @@ pub fn seal_backup(
     container.ciphertext = B64.encode(ct);
 
     serde_json::to_string(&container)
-        .map_err(|e| BackupContainerError::Malformed(e.to_string()))
+        .map_err(|e| BackupContainerError::Malformed(crate::error_text::json(&e)))
 }
 
 /// True when this text looks like a sealed container rather than a plain backup.
@@ -323,6 +323,19 @@ pub fn open_backup(text: &str, passphrase: &str) -> Result<String, BackupContain
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file that is no container, or one with a value of another kind, is refused
+    /// without a word of what it holds.
+    #[test]
+    fn a_file_that_does_not_read_is_not_quoted() {
+        let sealed = seal_backup("Rosenweg 14", "a passphrase", "track", "2026-01-01").unwrap();
+        let wrong = sealed.replacen("\"iterations\":3", "\"iterations\":\"Rosenweg 14\"", 1);
+        assert_ne!(wrong, sealed);
+        for text in [wrong.as_str(), "Rosenweg 14", "\"Rosenweg 14\""] {
+            let e = MobileError::from(open_backup(text, "a passphrase").unwrap_err());
+            assert!(!format!("{e} {e:?}").contains("Rosenweg"), "{e:?}");
+        }
+    }
 
     /// Written by the web implementation of this format, running under node
     /// with a fixed salt and nonce. The module depends on this: if the AAD

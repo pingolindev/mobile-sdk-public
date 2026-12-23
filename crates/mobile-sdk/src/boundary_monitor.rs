@@ -17,10 +17,12 @@
 
 //! E2EE Boundary Monitoring Service
 //!
-//! This module provides client-side boundary monitoring that maintains end-to-end encryption.
-//! The server never sees boundary coordinates or user locations: all checking happens locally.
+//! This module provides client-side boundary monitoring that
+//! maintains end-to-end encryption. The server never sees
+//! boundary coordinates or user locations: all checking happens
+//! locally.
 //!
-//! ## How it works
+//! How it works:
 //!
 //! 1. Client fetches encrypted places from the server
 //! 2. Client decrypts place coordinates using circle keys
@@ -28,16 +30,14 @@
 //! 4. Client decrypts incoming locations and checks against boundaries
 //! 5. When crossings are detected, client shows notifications and reports to server
 //!
-//! ## Background Monitoring
+//! In the background, monitoring uses what each platform offers.
 //!
-//! For iOS and Android, background monitoring is achieved through:
-//!
-//! ### iOS
+//! On iOS:
 //! - Silent Push Notifications (APNs) wake the app periodically
 //! - Background App Refresh provides additional wake opportunities
 //! - App processes queued location updates on wake
 //!
-//! ### Android
+//! On Android:
 //! - Foreground Service with notification keeps app alive
 //! - Firebase Cloud Messaging (FCM) for data messages
 //! - WorkManager for periodic sync when FCM unavailable
@@ -208,7 +208,7 @@ impl BoundaryMonitor {
             };
 
             if !self.crypto.has_circle_key(circle_id.clone()) {
-                tracing::warn!("Missing circle key for place {}, skipping", place.id);
+                tracing::warn!("Missing the circle's key for a place, skipping it");
                 continue;
             }
 
@@ -220,7 +220,7 @@ impl BoundaryMonitor {
             let name = match self.crypto.decrypt_data_v2(circle_id.clone(), place.encrypted_name.clone(), "name".to_string()) {
                 Ok(n) => n,
                 Err(e) => {
-                    tracing::warn!("Failed to decrypt place name for {}: {:?}", place.id, e);
+                    tracing::warn!("Failed to decrypt a place's name: {:?}", e);
                     continue;
                 }
             };
@@ -230,7 +230,7 @@ impl BoundaryMonitor {
             let location_json = match self.crypto.decrypt_data_v2(circle_id.clone(), place.encrypted_location.clone(), "location".to_string()) {
                 Ok(l) => l,
                 Err(e) => {
-                    tracing::warn!("Failed to decrypt place location for {}: {:?}", place.id, e);
+                    tracing::warn!("Failed to decrypt a place's location: {:?}", e);
                     continue;
                 }
             };
@@ -238,7 +238,7 @@ impl BoundaryMonitor {
             let location: Location = match serde_json::from_str(&location_json) {
                 Ok(l) => l,
                 Err(e) => {
-                    tracing::warn!("Failed to parse place location for {}: {}", place.id, e);
+                    tracing::warn!("Failed to parse a place's location: {}", crate::error_text::json(&e));
                     continue;
                 }
             };

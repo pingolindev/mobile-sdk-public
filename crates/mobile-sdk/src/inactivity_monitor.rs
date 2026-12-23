@@ -21,22 +21,22 @@
 //! go "offline" (stop sending location updates). This is implemented client-side
 //! to maintain E2EE: the server never knows activity patterns.
 //!
-//! ## How It Works
+//! How it works:
 //!
 //! 1. Client receives location updates from circle members via subscription
 //! 2. Client tracks "last seen" timestamp for each monitored user
 //! 3. When no update is received within the configured timeout, triggers alert
 //! 4. Alert shown locally (no server notification to preserve privacy)
 //!
-//! ## Privacy Considerations
+//! For privacy:
 //!
 //! - All monitoring happens on the observing client
 //! - Server doesn't know who is being monitored or their activity patterns
 //! - Alerts are local notifications only
 //!
-//! ## Platform Integration
+//! An Android app sets it up, feeds it and polls it like this. Nothing in this
+//! module runs on a timer of its own:
 //!
-//! ### Android
 //! ```kotlin
 //! // Every field is required: a uniffi record has no default arguments.
 //! val inactivityMonitor = InactivityMonitor.withConfig(
@@ -246,12 +246,12 @@ impl InactivityMonitor {
             is_inactive: false,
         };
 
-        tracing::info!("Starting inactivity monitoring for user {}", user_id);
+        tracing::info!("Starting inactivity monitoring for a member");
         self.monitored_users.write().await.insert(user_id, user);
     }
 
     pub async fn stop_monitoring(&self, user_id: &str) {
-        tracing::info!("Stopping inactivity monitoring for user {}", user_id);
+        tracing::info!("Stopping inactivity monitoring for a member");
         self.monitored_users.write().await.remove(user_id);
     }
 
@@ -270,7 +270,7 @@ impl InactivityMonitor {
             user.is_inactive = false;
 
             if was_inactive {
-                tracing::info!("User {} is now active again", user_id);
+                tracing::info!("A member is active again");
                 if let Some(callback) = &*self.callback.read().await {
                     callback.on_user_active(user_id.to_string(), user.display_name.clone());
                 }
@@ -330,8 +330,7 @@ impl InactivityMonitor {
                     };
 
                     tracing::info!(
-                        "User {} has been inactive for {} seconds",
-                        user.user_id,
+                        "A member has been inactive for {} seconds",
                         alert.inactive_duration_seconds
                     );
 

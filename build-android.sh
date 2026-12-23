@@ -21,9 +21,9 @@
 #
 # This is the whole recipe behind the .so files that ship inside the Android
 # apps: track-android and note-android carry the products of this script in
-# library/src/main/jniLibs/<abi>/ and library/src/main/java/uniffi/. Running
-# this script and diffing the result against those committed files is how you
-# check that the binaries match this source.
+# library/src/main/jniLibs/<abi>/ and library/src/main/java/uniffi/. The .so
+# files aren't byte-for-byte reproducible, because they contain the paths of
+# the machine that built them.
 #
 # Outputs (under ./build/android/ by default):
 #
@@ -56,7 +56,7 @@
 #
 #         <parent>/
 #           mobile-sdk/          <- this repo
-#           pingolin-crypto/     <- git@github.com:pingolindev/pingolin-crypto.git
+#           pingolin-crypto/     <- https://github.com/pingolindev/pingolin-crypto-public.git
 #
 # ABIS
 #

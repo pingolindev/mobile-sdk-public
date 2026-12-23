@@ -1,3 +1,19 @@
+// Copyright (c) 2026 Pingolin LLC
+//
+// This file is part of Pingolin Mobile SDK.
+//
+// Pingolin Mobile SDK is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Pingolin Mobile SDK is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+
 //! The compact geocoding files.
 //!
 //! A region's pack holds its cells, each one zstd frame that is fetched on its own
@@ -144,13 +160,13 @@ pub(crate) fn parse_directory(bytes: &[u8]) -> Result<Vec<Entry>, String> {
         let id_len = chunk[0..8].iter().position(|&b| b == 0).unwrap_or(8);
         let cell = std::str::from_utf8(&chunk[0..id_len]).map_err(|_| "a cell id that is not text")?;
         if cell.is_empty() || !cell.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(format!("not a cell id: {cell:?}"));
+            return Err("a cell id of other characters than letters and digits".to_string());
         }
         let offset = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
         let length = u32::from_le_bytes(chunk[16..20].try_into().unwrap());
         // Back to back, in order: anything else is a damaged or foreign directory.
         if offset != end {
-            return Err(format!("cell {cell} is not where the directory says"));
+            return Err("a cell that is not where the directory says".to_string());
         }
         end = offset + u64::from(length);
         out.push(Entry { cell: cell.to_string(), offset, length, hash8: chunk[20..28].try_into().unwrap() });
@@ -457,7 +473,7 @@ const FULL_TEXT: [(&str, &str, &str); 2] = [
 /// before they came back: true when it built any. A tile already
 /// holding them is left as it is.
 pub(crate) fn ensure_full_text(path: &Path) -> Result<bool, String> {
-    let sql = |e: rusqlite::Error| format!("cannot index the tile: {e}");
+    let sql = |e: rusqlite::Error| format!("cannot index the tile: {}", crate::error_text::sql(&e));
     let mut conn = Connection::open(path).map_err(sql)?;
     conn.busy_timeout(std::time::Duration::from_secs(2)).map_err(sql)?;
     let missing: Vec<&(&str, &str, &str)> = FULL_TEXT
@@ -497,7 +513,7 @@ pub(crate) fn write_db(path: &Path, payload: &[u8]) -> Result<(usize, usize), St
     let tmp = path.with_extension("sqlite.part");
     let _ = std::fs::remove_file(&tmp);
     let result = (|| -> Result<(usize, usize), String> {
-        let sql = |e: rusqlite::Error| format!("cannot write the cell's file: {e}");
+        let sql = |e: rusqlite::Error| format!("cannot write the cell's file: {}", crate::error_text::sql(&e));
         let kind = cell_kind(payload)?;
         let mut conn = Connection::open(&tmp).map_err(sql)?;
         conn.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;").map_err(sql)?;
@@ -559,7 +575,7 @@ struct TableWriter<'c> {
 
 impl CellRows for TableWriter<'_> {
     fn meta(&mut self, key: &str, value: &str) -> Result<(), String> {
-        self.meta.execute(params![key, value]).map(|_| ()).map_err(|e| e.to_string())
+        self.meta.execute(params![key, value]).map(|_| ()).map_err(|e| crate::error_text::sql(&e))
     }
 
     fn address(&mut self, a: &AddressRow) -> Result<(), String> {
@@ -580,7 +596,7 @@ impl CellRows for TableWriter<'_> {
             a.confidence_e4 as f64 / CONFIDENCE_SCALE,
         ])
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| crate::error_text::sql(&e))
     }
 
     fn place(&mut self, p: &PlaceRow) -> Result<(), String> {
@@ -600,7 +616,7 @@ impl CellRows for TableWriter<'_> {
             nullable(p.postcode),
         ])
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| crate::error_text::sql(&e))
     }
 }
 
@@ -616,15 +632,15 @@ pub(crate) async fn fetch_range(client: &reqwest::Client, url: &str, start: u64,
             Ok(resp) if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => match resp.bytes().await {
                 Ok(b) if b.len() == want => return Ok(b.to_vec()),
                 Ok(b) => last = format!("{} bytes for a range of {want}", b.len()),
-                Err(e) => last = format!("{e:?}"),
+                Err(e) => last = crate::error_text::net(e),
             },
             Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                 Ok(b) if b.len() >= start as usize + want => return Ok(b[start as usize..start as usize + want].to_vec()),
                 Ok(b) => last = format!("a file of {} bytes for bytes {start}-{end}", b.len()),
-                Err(e) => last = format!("{e:?}"),
+                Err(e) => last = crate::error_text::net(e),
             },
             Ok(resp) => last = format!("HTTP {}", resp.status()),
-            Err(e) => last = format!("{e:?}"),
+            Err(e) => last = crate::error_text::net(e),
         }
         if attempt < 3 {
             tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
@@ -650,7 +666,7 @@ pub(crate) async fn fetch_directory(client: &reqwest::Client, url: &str, region:
 /// One cell of a pack, fetched by range and opened.
 pub(crate) async fn fetch_cell(client: &reqwest::Client, url: &str, entry: &Entry) -> Result<Vec<u8>, String> {
     if entry.length == 0 {
-        return Err(format!("cell {} has no bytes", entry.cell));
+        return Err("a cell with no bytes".to_string());
     }
     let frame = fetch_range(client, url, entry.offset, entry.offset + u64::from(entry.length) - 1).await?;
     open_frame(&frame, &entry.hash8)
@@ -878,8 +894,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A tile written without the full-text indexes (as some earlier dev builds
-    /// did) gets them, once, and a tile that has them is left alone.
+    /// A tile written without the full-text indexes (as some earlier builds did)
+    /// gets them, once, and a tile that has them is left alone.
     #[test]
     fn a_tile_without_the_full_text_indexes_gets_them() {
         let dir = temp_dir("fts");

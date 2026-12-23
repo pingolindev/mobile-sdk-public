@@ -1,3 +1,19 @@
+// Copyright (c) 2026 Pingolin LLC
+//
+// This file is part of Pingolin Mobile SDK.
+//
+// Pingolin Mobile SDK is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Pingolin Mobile SDK is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+
 //! What a search on the area and place files asks, from what was typed.
 //!
 //! One reading of the words serves three queries: the full-text query on a
@@ -320,7 +336,7 @@ pub(crate) fn is_folded(conn: &Connection) -> bool {
 /// download, or a copy, put in place whole after): a shard is replaced by
 /// rename, and SQLite can corrupt a file written in place while that happens.
 pub(crate) fn fold_index(conn: &Connection) -> Result<(), String> {
-    register_fold(conn).map_err(|e| e.to_string())?;
+    register_fold(conn).map_err(|e| crate::error_text::sql(&e))?;
     let mut sql = String::new();
     for (table, name, folded) in FOLDED {
         if has_table(conn, table) && !has_column(conn, table, folded) {
@@ -332,7 +348,7 @@ pub(crate) fn fold_index(conn: &Connection) -> Result<(), String> {
     }
     conn.execute_batch(&format!("BEGIN IMMEDIATE; {sql}COMMIT;")).map_err(|e| {
         let _ = conn.execute_batch("ROLLBACK");
-        e.to_string()
+        crate::error_text::sql(&e)
     })
 }
 
